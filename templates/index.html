@@ -3,7 +3,7 @@
 
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=0.5" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <link rel="stylesheet" href="styles.css" />
   <title>延河下载器</title>
 </head>
@@ -20,6 +20,13 @@
   <div id="taskPopup" class="popup">
     <div class="popup-content">
       <span class="close">&times;</span>
+      <div class="form-group">
+        <label for="platform">平台：</label>
+        <select id="platform" class="input-field" onchange="changePlatform()">
+          <option value="yanhe">旧延河</option>
+          <option value="aita">AITA 新延河</option>
+        </select>
+      </div>
 
       <!-- 课程搜索区域 -->
       <div class="form-group search-section">
@@ -53,17 +60,27 @@
       <!-- 原有表单 -->
       <form id="taskForm">
         <div class="form-group">
-          <label for="courseId">课程ID号:</label>
+          <label for="courseId">课程 ID 或完整 URL:</label>
           <input type="text" id="courseId" name="courseId" class="input-field" />
           <label for="auth">身份认证码: </label>
           <p id="auth_prompt">{{ auth_prompt }}</p>
-          <input type="text" id="auth" name="auth" class="input-field" placeholder="{{ auth }}" />
+          <input type="password" id="auth" name="auth" class="input-field" placeholder="已有登录可留空" autocomplete="off" />
           <button type="button" class="btn" onclick="fetchCourseNumber()">
             获取课程信息
           </button>
           <button type="button" class="btn" onclick="ssoLogin()">
             SSO 登录
           </button>
+        </div>
+        <div class="form-group" id="aitaTracks" style="display:none">
+          <label>AITA 下载轨道（请按该课次实际可用媒体选择）：</label>
+          <label><input type="checkbox" value="main" checked />教师机位</label>
+          <label><input type="checkbox" value="vga" />屏幕</label>
+          <label><input type="checkbox" value="student" />学生机位</label>
+          <label><input type="checkbox" value="bluetooth" />独立音轨（仅该课次提供时）</label>
+          <label><input type="checkbox" value="main_audio" />教师视频内嵌音频</label>
+          <label><input type="checkbox" value="vga_audio" />屏幕视频内嵌音频</label>
+          <p>状态就绪不保证每个机位都有媒体；下载时会核查所选轨道。</p>
         </div>
         <div class="form-group">
           <label for="downloadType">下载类型:</label>

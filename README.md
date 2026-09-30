@@ -1,5 +1,34 @@
 # BIT_yanhe_download
 
+## AITA 新延河课堂（源码运行）
+
+先安装 Python 依赖和 `ffmpeg`、`ffprobe`，运行 `uv sync`。旧延河仍是默认平台；新站需显式选择：
+
+```bash
+uv run python main.py --platform aita --tracks main 'https://aita.yanhekt.cn/livingroom?course_id=106238&sub_id=1549054'
+uv run python main.py --platform aita --tracks main,student 106238
+uv run python webui_interface.py
+```
+
+`--tracks` 可选 `main,vga,student,bluetooth,main_audio,vga_audio`，分别代表教师机位、屏幕、学生机位、独立音轨、教师视频内嵌音频和屏幕视频内嵌音频。传入课程 ID 时会选择该课程全部课次；传入带 `sub_id` 的完整播放页 URL 时只选该课次。非终端下未给 `--tracks` 仍会提示选择课次；给出 `--tracks` 与课程参数可直接运行。终端中不传平台参数会先在 TUI 选择旧站或 AITA。WebUI 新建任务时也要先选平台，AITA 搜索仅搜索当前账号“我的课程”。
+
+TUI 的 AITA“我的课程”和“搜索我的课程”会自动逐页收齐课程或匹配结果，再显示在同一个选课列表中；每页 16 门，最多请求 100 页。遇到重复页、读取失败或达到分页上限会显示错误，不把已读取的部分冒充完整列表。旧站维持原有选课方式。
+
+AITA 使用单独的 `aita-cookies.lwp`，与旧站 `auth.txt` 分开。可运行 `uv run python auth_aita.py --browser-login` 在浏览器中登录，或 `uv run python auth_aita.py --import-cookies /path/to/cookies.lwp` 导入本人的 cookie 文件；`--check` 可检查当前会话。也可在 WebUI 的认证栏导入 cookie header 或 `_token`，请求通过 POST 发送。浏览器登录需要可选的 Patchright；已有可用 cookie 时不需要它。Cookie 文件请仅留在本机，默认应是仅本人可读。
+
+首次使用浏览器登录时，先安装项目中的 Patchright 依赖和对应的 Chromium：
+
+```bash
+uv sync --group dev
+uv run patchright install chromium
+uv run python auth_aita.py --browser-login
+```
+
+AITA 媒体在每次执行课次任务时重新查询。课次状态就绪不保证教师、屏幕、学生或独立音轨都存在；默认只勾选教师机位，提交前可改选。播放源按当前 API 实际返回的 MP4/HLS/AAC 决定；某些课次的某机位可能不可用，任务会显示失败及所选轨道。曾观察到教师 MP4、学生 MP4、教师 HLS 与 AAC 可访问，同时某 PPT `frim_files` 地址返回 404；这只是历史样本，不代表所有课程的可用性。AITA 输出保存到 `output/` 下按课程和课次分隔的目录；旧站输出目录保持原有规则。
+
+本次运行验收环境为 macOS。WebUI 取消 AITA 任务时，POSIX 路径会清理正在运行的 ffmpeg 子进程；Windows 尚无同等子进程清理保证。Windows 用户取消 HLS 下载后应确认 ffmpeg 是否仍在运行。
+
+
 ## 介绍
 
 本项目 fork 自 [BITNP/BIT_yanhe_download](https://github.com/BITNP/BIT_yanhe_download)（upstream，最早由个人作者 [AuYang261](https://github.com/AuYang261/BIT_yanhe_download) 创建）。**本 fork 系 vibe coding 产物，代码与文档仅供参考，使用前请自行验证。** 在原项目基础上，本 fork 增加了以下增强（upstream release 不包含这些功能，建议从源码运行本 fork）：
