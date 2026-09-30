@@ -1,5 +1,6 @@
 import multiprocessing
 import os
+import signal
 import threading
 import time
 import uuid
@@ -17,6 +18,7 @@ from flask import (
 
 import m3u8dl
 import utils
+from platforms import parse_course_reference, provider_for
 
 load_dotenv()
 
@@ -79,6 +81,20 @@ def executor_progress_callback(cur, tot, merge_status):
     return False
 
 
+def _require_output(path):
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        raise RuntimeError("下载未生成完整产物")
+
+
+def _legacy_mp4(output, name):
+    return os.path.join(output, utils.sanitize_filename(name) + ".mp4")
+
+
+def _cancel_aita_worker(signum, _frame):
+    # Unwind the media layer so its subprocess cleanup can kill and reap ffmpeg.
+    raise SystemExit(128 + signum)
+
+
 def execute_one_download_task_worker(task_dict, father_queue):
     global current_task_uuid, g_father_queue
     print("Starting queued download")
@@ -86,37 +102,60 @@ def execute_one_download_task_worker(task_dict, father_queue):
     output = task_dict["output"]
     name = utils.sanitize_filename(task_dict["name"])
     g_father_queue = father_queue
+    if task_dict.get("provider") == "aita":
+        previous_handler = (signal.signal(signal.SIGTERM, _cancel_aita_worker)
+                            if os.name == "posix" else None)
+        try:
+            from aita_download import download_lesson
+            client = provider_for("aita")
+            try:
+                download_lesson(task_dict["lesson"], name, task_dict["tracks"],
+                                progress_callback=executor_progress_callback, client=client)
+            except Exception:
+                selected = ", ".join(k.removeprefix("want_") for k, v in task_dict["tracks"].items() if v)
+                father_queue.put({"uuid": current_task_uuid, "error": f"所选轨道 {selected} 下载失败，请检查该课次媒体是否可用"})
+                raise RuntimeError("AITA 下载失败") from None
+        finally:
+            if previous_handler is not None:
+                signal.signal(signal.SIGTERM, previous_handler)
+        return
     if task_dict.get("download_type") == "3":
         # 双轨合并: main + vga + 蓝牙 -> mkv
         os.makedirs(output, exist_ok=True)
         print("Downloading camera (main)...")
         m3u8dl.M3u8Download(task_dict["main_url"], output, name + "-main", progress_callback=executor_progress_callback)
+        _require_output(_legacy_mp4(output, name + "-main"))
         print("Downloading screen (vga)...")
         m3u8dl.M3u8Download(task_dict["vga_url"], output, name + "-vga", progress_callback=executor_progress_callback)
+        _require_output(_legacy_mp4(output, name + "-vga"))
         audio_aac = None
         audio_url = task_dict.get("audio_url", "")
         if audio_url:
             print("Downloading bluetooth audio...")
             utils.download_audio(audio_url, output, name + "-main")
-            audio_aac = os.path.join(output, name + "-main.aac")
+            audio_aac = os.path.join(output, utils.sanitize_filename(name + "-main") + ".aac")
+            _require_output(audio_aac)
         mkv_path = os.path.join(output, name + ".mkv")
         print("Merging to mkv...")
         m3u8dl.merge_to_mkv(
-            os.path.join(output, name + "-main.mp4"),
-            os.path.join(output, name + "-vga.mp4"),
+            _legacy_mp4(output, name + "-main"),
+            _legacy_mp4(output, name + "-vga"),
             audio_aac,
             mkv_path,
             vga_offset=-0.5,
         )
+        _require_output(mkv_path)
         print(f"Merged: {mkv_path}")
         return
     url = task_dict["url"]
     m3u8dl.M3u8Download(url, output, name, progress_callback=executor_progress_callback)
+    _require_output(_legacy_mp4(output, name))
     if task_dict["download_audio"]:
         audio_url = task_dict["audio_url"]
         if audio_url:
             print("Downloading audio...")
             utils.download_audio(audio_url, output, name)
+            _require_output(os.path.join(output, utils.sanitize_filename(name) + ".aac"))
             print("Download audio successfully.")
     return
 
@@ -137,15 +176,27 @@ def run_queued_task(task):
                 except Empty:
                     continue
                 if message["uuid"] == task["uuid"]:
+                    if "error" in message:
+                        task["error"] = message["error"]
+                        continue
                     task.update({key: message[key] for key in ("cur", "tot", "merge_status")})
         finally:
             if process.is_alive():
                 process.terminate()
-            process.join()
+            process.join(timeout=3)
+            while True:
+                try:
+                    message = queue.get_nowait()
+                except Empty:
+                    break
+                if isinstance(message, dict) and message.get("uuid") == task["uuid"] and "error" in message:
+                    task["error"] = message["error"]
         if not task["canceled"]:
             task["merge_status"] = 2 if process.exitcode == 0 else -1
             if process.exitcode == 0:
                 task["cur"] = task["tot"] = max(1, task["tot"])
+            else:
+                task.setdefault("error", "下载进程失败；请查看本地服务端日志")
     finally:
         queue.close()
 
@@ -163,6 +214,7 @@ def execute_tasks():
                     run_queued_task(task)
                 except (OSError, EOFError, RuntimeError, ValueError):
                     task["merge_status"] = -1
+                    task.setdefault("error", "任务执行器异常，请查看本地服务端日志")
             if task["canceled"] and task in all_task_status:
                 all_task_status.remove(task)
         finally:
@@ -174,49 +226,84 @@ def index():
     auth = utils.read_auth()
     return render_template(
         "index.html",
-        auth=auth,
         auth_prompt="" if auth else "。".join(utils.auth_prompt()),
     )
 
 
-@app.route("/get_course")
+def _request_platform(data):
+    platform = data.get("platform", "yanhe")
+    if platform not in ("yanhe", "aita"):
+        raise ValueError("未知平台")
+    return platform
+
+
+def _error_response(exc, platform, status=500):
+    # API messages can contain signed URLs or authentication material.
+    from aita_client import AitaAuthError
+    if isinstance(exc, AitaAuthError):
+        return jsonify({"code": 403, "msg": "AITA 认证失败，请重新登录或导入 cookie"}), 403
+    msg = "AITA 读取失败，请查看本地服务端日志" if platform == "aita" else "旧延河请求失败，请查看本地服务端日志"
+    return jsonify({"code": status, "msg": msg}), status
+
+
+@app.route("/get_course", methods=["POST"])
 def get_course():
-    course_id = request.args.get("course_id")
-    auth = request.args.get("auth")
-    if auth:
-        utils.write_auth(auth)
-    if not utils.test_auth(courseID=course_id):
-        # 尝试 SSO 自动登录
-        if utils.ensure_auth(courseID=course_id):
-            pass
-        else:
-            utils.remove_auth()
-            return jsonify({"code": 403, "msg": "。".join(utils.auth_prompt(False))})
+    data = request.get_json(silent=True) or {}
     try:
-        videoList, courseName, professor = utils.get_course_info(courseID=course_id)
-    except Exception:
-        return jsonify({"videoList": [], "courseName": "", "professor": ""})
+        platform = _request_platform(data)
+        course_id, sub_id = parse_course_reference(data.get("course_id"), platform)
+        provider = provider_for(platform)
+        auth = data.get("auth", "")
+        if auth:
+            if platform == "aita":
+                provider.set_auth(auth)
+            else:
+                utils.write_auth(auth)
+        authenticated = (provider.ensure_auth(courseID=course_id) if platform == "yanhe"
+                         else provider.ensure_auth())
+        if not authenticated:
+            return jsonify({"code": 403, "msg": "认证失败，请重新登录"}), 403
+        videoList, courseName, professor = provider.get_course_info(courseID=course_id)
+        if sub_id:
+            videoList = [v for v in videoList if str(v.get("id")) == sub_id]
+            if not videoList:
+                raise ValueError("课程中没有指定课次")
+    except ValueError as exc:
+        return jsonify({"code": 400, "msg": str(exc)}), 400
+    except Exception as exc:
+        return _error_response(exc, data.get("platform", "yanhe"))
     return jsonify(
-        {"videoList": videoList, "courseName": courseName, "professor": professor}
+        {"code": 0, "videoList": videoList, "courseName": courseName, "professor": professor}
     )
 
 
 @app.route("/new_task", methods=["POST"])
 def new_task():
     global task_queue, all_task_status
-    data = request.json
-    course_id = data["course_id"]
-    course_number = data["course_number"]
-    download_version = data["download_version"]
-    download_audio = data["download_audio"]
-    videoList, courseName, professor = utils.get_course_info(courseID=course_id)
-    course_number_arr = course_number.split(",")
+    data = request.get_json(silent=True) or {}
+    try:
+        platform = _request_platform(data)
+        course_id, sub_id = parse_course_reference(data.get("course_id"), platform)
+        provider = provider_for(platform)
+        videoList, courseName, professor = provider.get_course_info(courseID=course_id)
+        if sub_id:
+            videoList = [v for v in videoList if str(v.get("id")) == sub_id]
+        selected = [int(s) for s in str(data.get("course_number", "")).split(",") if s.strip()]
+        if not selected or any(i < 0 or i >= len(videoList) for i in selected):
+            raise ValueError("请至少选择一个有效课次")
+        if platform == "aita":
+            from main import parse_tracks
+            tracks = parse_tracks(data.get("tracks", "main"))
+    except (ValueError, TypeError, KeyError) as exc:
+        return jsonify({"code": 400, "msg": str(exc)}), 400
+    except Exception as exc:
+        return _error_response(exc, data.get("platform", "yanhe"))
+    download_version = data.get("download_version", "1")
+    download_audio = data.get("download_audio", "2")
     ret_id = []
-    for courseNum in course_number_arr:
-        courseNumT = int(courseNum)
+    for courseNumT in selected:
         c = videoList[courseNumT]
         name = courseName + "-" + professor + "-" + c["title"]
-        print(name)
 
         cur_uuid = str(uuid.uuid4())
         ret_id.append(cur_uuid)
@@ -232,7 +319,18 @@ def new_task():
             "download_type": download_version,
             "download_audio": download_audio == "1",
             "audio_url": "",
+            "provider": platform,
         }
+
+        if platform == "aita":
+            task_status["lesson"] = {
+                "provider": "aita", "course_id": c.get("course_id", course_id),
+                "id": c["id"], "title": c["title"],
+            }
+            task_status["tracks"] = tracks.copy()
+            all_task_status.append(task_status)
+            task_queue.put({"uuid": cur_uuid})
+            continue
 
         task_status["audio_url"] = utils.get_audio_url(c["video_ids"][0])
         if download_version == "3":
@@ -258,7 +356,10 @@ def new_task():
 @app.route("/get_status")
 def get_status():
     global all_task_status
-    return jsonify(all_task_status)
+    safe_keys = ("uuid", "name", "cur", "tot", "canceled", "merge_status",
+                 "download_type", "provider", "error")
+    return jsonify([{k: task[k] for k in safe_keys if k in task}
+                    for task in all_task_status])
 
 
 @app.route("/kill_task")
@@ -267,7 +368,7 @@ def kill_task():
     uuid = request.args.get("uuid")
     found = find_all_task_by_uuid(uuid)
     if not found:
-        return jsonify({"status": "ok"})
+        return jsonify({"code": 404, "msg": "任务不存在"}), 404
     task, _ = found
     if task["merge_status"] in (2, -1):
         all_task_status.remove(task)
@@ -284,6 +385,21 @@ def sso_login():
     注意: Tier 3 有头浏览器会弹窗, 可能耗时几分钟, threaded 模式下不阻塞其他请求。
     """
     data = request.json or {}
+    platform = data.get("platform", "yanhe")
+    if platform == "aita":
+        try:
+            client = provider_for("aita")
+            if data.get("auth"):
+                client.set_auth(data["auth"])
+            elif data.get("student_id") and data.get("password"):
+                client.login(data["student_id"], data["password"])
+            if not client.ensure_auth():
+                return jsonify({"code": 403, "msg": "AITA 认证失败，请重新登录或导入 cookie"}), 403
+            return jsonify({"code": 0, "msg": "AITA 登录成功"})
+        except Exception as exc:
+            return _error_response(exc, "aita")
+    if platform != "yanhe":
+        return jsonify({"code": 400, "msg": "未知平台"}), 400
     student_id = data.get("student_id", "") or None
     password = data.get("password", "") or None
     course_id = data.get("course_id", "")
@@ -303,7 +419,7 @@ def sso_login():
             return jsonify({"code": 401, "msg": "账号或密码错误, 请检查 .env 中的 STUDENT_ID/PASSWORD"})
         return jsonify({"code": 401, "msg": f"SSO 登录失败 (exit={rc}), 请重试或检查凭据"})
     except Exception as e:
-        return jsonify({"code": 401, "msg": str(e)})
+        return jsonify({"code": 401, "msg": "SSO 登录失败，请查看本地服务端日志"})
 
 
 @app.route("/sso_config")
@@ -326,14 +442,17 @@ def search_courses():
     page = int(request.args.get("page", 1))
     page_size = int(request.args.get("page_size", 16))
     semesters_str = request.args.get("semesters", "")
-    semesters = [int(s) for s in semesters_str.split(",") if s.strip()] if semesters_str else None
+    platform = request.args.get("platform", "yanhe")
+    semesters = [s for s in semesters_str.split(",") if s.strip()] if semesters_str else None
     try:
-        if not utils.ensure_auth():
+        provider = provider_for(platform)
+        if not provider.ensure_auth():
             return jsonify({"code": 403, "msg": "请先登录"})
-        result = utils.search_courses(keyword=keyword, page=page, page_size=page_size, semesters=semesters)
-        return jsonify({"code": 0, "data": result})
+        result = provider.search_courses(keyword=keyword, page=page, page_size=page_size, semesters=semesters)
+        return jsonify({"code": 0, "data": {"data": result, "current_page": page,
+                                            "last_page": page + (1 if len(result) == page_size else 0)}})
     except Exception as e:
-        return jsonify({"code": 500, "msg": str(e)})
+        return _error_response(e, platform)
 
 
 @app.route("/my_courses")
@@ -341,23 +460,27 @@ def my_courses():
     """获取个人录播课程"""
     page = int(request.args.get("page", 1))
     page_size = int(request.args.get("page_size", 16))
+    platform = request.args.get("platform", "yanhe")
     try:
-        if not utils.ensure_auth():
+        provider = provider_for(platform)
+        if not provider.ensure_auth():
             return jsonify({"code": 403, "msg": "请先登录"})
-        result = utils.get_my_courses(page=page, page_size=page_size)
-        return jsonify({"code": 0, "data": result})
+        result = provider.get_my_courses(page=page, page_size=page_size)
+        return jsonify({"code": 0, "data": {"data": result, "current_page": page,
+                                            "last_page": page + (1 if len(result) == page_size else 0)}})
     except Exception as e:
-        return jsonify({"code": 500, "msg": str(e)})
+        return _error_response(e, platform)
 
 
 @app.route("/semesters")
 def semesters():
     """获取学期标签列表"""
+    platform = request.args.get("platform", "yanhe")
     try:
-        result = utils.get_semesters()
+        result = provider_for(platform).get_semesters()
         return jsonify({"code": 0, "data": result})
     except Exception as e:
-        return jsonify({"code": 500, "msg": str(e)})
+        return _error_response(e, platform)
 
 
 @app.route("/<path:path>")

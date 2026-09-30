@@ -1,367 +1,212 @@
-document.getElementById("newTaskButton").onclick = function () {
-  document.getElementById("taskPopup").style.display = "block";
-  loadSemesters();
-};
-
-document.getElementsByClassName("close")[0].onclick = function () {
-  document.getElementById("taskPopup").style.display = "none";
-};
-
-// ====== 课程搜索功能 ======
+const byId = (id) => document.getElementById(id);
+const platform = () => byId("platform").value;
 let currentSearchPage = 1;
-let searchDebounceTimer = null;
+
+byId("newTaskButton").onclick = () => { byId("taskPopup").style.display = "block"; loadSemesters(); };
+document.querySelector(".close").onclick = () => { byId("taskPopup").style.display = "none"; };
+
+function showResult(message) {
+  const box = byId("searchResults");
+  box.replaceChildren();
+  const p = document.createElement("p");
+  p.className = "search-hint";
+  p.textContent = message;
+  box.append(p);
+}
+
+function changePlatform() {
+  const aita = platform() === "aita";
+  byId("aitaTracks").style.display = aita ? "block" : "none";
+  byId("downloadType").closest(".form-group").style.display = aita ? "none" : "block";
+  byId("downloadAudio").closest(".form-group").style.display = aita ? "none" : "block";
+  document.querySelector('.tab[data-tab="search"]').textContent = aita ? "搜索我的课程" : "搜索课程";
+  byId("auth_prompt").textContent = aita ? "AITA 使用独立 cookie；可在此导入，或运行 auth_aita.py" : "旧延河使用独立 Bearer token";
+  byId("courseList").replaceChildren();
+  showResult(aita ? "仅搜索当前账号的课程" : "搜索课程后点击选择");
+  byId("pagination").replaceChildren();
+  loadSemesters();
+}
 
 function switchTab(tab) {
-  document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-  document.querySelector(`.tab[data-tab="${tab}"]`).classList.add("active");
-  document.getElementById("searchPanel").style.display = tab === "search" ? "block" : "none";
-  document.getElementById("myPanel").style.display = tab === "my" ? "block" : "none";
-  document.getElementById("searchResults").innerHTML = "";
-  document.getElementById("pagination").innerHTML = "";
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tab));
+  byId("searchPanel").style.display = tab === "search" ? "block" : "none";
+  byId("myPanel").style.display = tab === "my" ? "block" : "none";
+  showResult("");
+  byId("pagination").replaceChildren();
 }
 
-function loadSemesters() {
-  fetch("/semesters")
-    .then((r) => r.json())
-    .then((data) => {
-      if (data.code !== 0) return;
-      const select = document.getElementById("semesterFilter");
-      select.innerHTML = '<option value="">\u5168\u90e8\u5b66\u671f</option>';
-      data.data.forEach((s) => {
-        select.innerHTML += `<option value="${s.id}">${s.name}</option>`;
-      });
-    });
+async function loadSemesters() {
+  const select = byId("semesterFilter");
+  select.replaceChildren(new Option("全部学期", ""));
+  try {
+    const data = await (await fetch(`/semesters?platform=${platform()}`)).json();
+    if (data.code === 0) (data.data || []).forEach((s) => select.add(new Option(s.name, s.id)));
+  } catch (error) { showResult(`学期读取失败: ${error}`); }
 }
 
-function doSearch(page) {
-  const keyword = document.getElementById("searchKeyword").value.trim();
-  const semester = document.getElementById("semesterFilter").value;
-  const p = page || 1;
-  currentSearchPage = p;
-
-  let url = `/search_courses?keyword=${encodeURIComponent(keyword)}&page=${p}&page_size=16`;
-  if (semester) url += `&semesters=${semester}`;
-
-  document.getElementById("searchResults").innerHTML = '<p class="search-hint">\u641c\u7d22\u4e2d...</p>';
-  fetch(url)
-    .then((r) => r.json())
-    .then((data) => {
-      if (data.code !== 0) {
-        document.getElementById("searchResults").innerHTML = `<p class="search-hint">${data.msg || "\u641c\u7d22\u5931\u8d25"}</p>`;
-        return;
-      }
-      renderCourseResults(data.data);
-    })
-    .catch((err) => {
-      document.getElementById("searchResults").innerHTML = `<p class="search-hint">\u8bf7\u6c42\u5931\u8d25: ${err}</p>`;
-    });
-}
-
-function loadMyCourses(page) {
-  const p = page || 1;
-  currentSearchPage = p;
-  document.getElementById("searchResults").innerHTML = '<p class="search-hint">\u52a0\u8f7d\u4e2d...</p>';
-  fetch(`/my_courses?page=${p}&page_size=16`)
-    .then((r) => r.json())
-    .then((data) => {
-      if (data.code !== 0) {
-        document.getElementById("searchResults").innerHTML = `<p class="search-hint">${data.msg || "\u52a0\u8f7d\u5931\u8d25"}</p>`;
-        return;
-      }
-      renderCourseResults(data.data);
-    })
-    .catch((err) => {
-      document.getElementById("searchResults").innerHTML = `<p class="search-hint">\u8bf7\u6c42\u5931\u8d25: ${err}</p>`;
-    });
-}
-
-function renderCourseResults(resultData) {
-  const courses = resultData.data || [];
-  const container = document.getElementById("searchResults");
-  const pagination = document.getElementById("pagination");
-
-  if (!courses.length) {
-    container.innerHTML = '<p class="search-hint">\u672a\u627e\u5230\u76f8\u5173\u8bfe\u7a0b</p>';
-    pagination.innerHTML = "";
-    return;
+async function loadCourses(kind, page = 1) {
+  currentSearchPage = page;
+  const params = new URLSearchParams({ platform: platform(), page: String(page), page_size: "16" });
+  if (kind === "search") {
+    params.set("keyword", byId("searchKeyword").value.trim());
+    if (byId("semesterFilter").value) params.set("semesters", byId("semesterFilter").value);
   }
+  showResult("加载中...");
+  try {
+    const data = await (await fetch(`/${kind === "my" ? "my_courses" : "search_courses"}?${params}`)).json();
+    if (data.code !== 0) { showResult(data.msg || "课程读取失败"); return; }
+    renderCourseResults(data.data);
+  } catch (error) { showResult(`课程读取失败: ${error}`); }
+}
+function doSearch(page) { loadCourses("search", page || 1); }
+function loadMyCourses(page) { loadCourses("my", page || 1); }
+function navigatePage(page) { loadCourses(document.querySelector(".tab.active").dataset.tab, page); }
 
-  let html = "";
-  courses.forEach((c) => {
-    const profs = (c.professors || []).map((p) => (typeof p === "string" ? p : p.name || "")).join(", ");
-    const college = c.college_name || "";
-    const year = c.school_year || "";
-    const semester = c.semester === "1" ? "\u7b2c\u4e00\u5b66\u671f" : c.semester === "2" ? "\u7b2c\u4e8c\u5b66\u671f" : c.semester || "";
-    html += `
-      <div class="course-item" onclick="selectCourse(${c.id})">
-        <div class="course-name">${c.name_zh || c.name || "\u672a\u77e5"}</div>
-        <div class="course-meta">${profs}${college ? " | " + college : ""}${year ? " | " + year + " " + semester : ""}</div>
-      </div>`;
+function renderCourseResults(result) {
+  const courses = Array.isArray(result) ? result : result.data || [];
+  const box = byId("searchResults");
+  box.replaceChildren();
+  if (!courses.length) { showResult("未找到相关课程"); byId("pagination").replaceChildren(); return; }
+  courses.forEach((course) => {
+    const item = document.createElement("div");
+    item.className = "course-item";
+    const title = document.createElement("div");
+    title.className = "course-name";
+    title.textContent = course.name_zh || course.name || "未知";
+    const meta = document.createElement("div");
+    meta.className = "course-meta";
+    const professors = (course.professors || []).map((p) => typeof p === "string" ? p : p.name || "").join(", ");
+    meta.textContent = [professors, course.college_name, course.school_year, course.semester].filter(Boolean).join(" | ");
+    item.append(title, meta);
+    item.onclick = () => selectCourse(course.id);
+    box.append(item);
   });
-  container.innerHTML = html;
-
-  // 分页
-  const currentPage = resultData.current_page || 1;
-  const lastPage = resultData.last_page || 1;
-  let pageHtml = "";
-  if (lastPage > 1) {
-    if (currentPage > 1) {
-      pageHtml += `<button class="page-btn" onclick="navigatePage(${currentPage - 1})">\u4e0a\u4e00\u9875</button>`;
-    }
-    pageHtml += `<span class="page-info">\u7b2c ${currentPage} / ${lastPage} \u9875\uff0c\u5171 ${resultData.total || 0} \u95e8\u8bfe</span>`;
-    if (currentPage < lastPage) {
-      pageHtml += `<button class="page-btn" onclick="navigatePage(${currentPage + 1})">\u4e0b\u4e00\u9875</button>`;
-    }
-  } else {
-    pageHtml = `<span class="page-info">\u5171 ${resultData.total || courses.length} \u95e8\u8bfe</span>`;
-  }
-  pagination.innerHTML = pageHtml;
+  const pagination = byId("pagination");
+  pagination.replaceChildren();
+  const current = Number(result.current_page || currentSearchPage);
+  const last = Number(result.last_page || current);
+  if (current > 1) addPageButton("上一页", current - 1);
+  const info = document.createElement("span");
+  info.className = "page-info";
+  info.textContent = `第 ${current} / ${last} 页`;
+  pagination.append(info);
+  if (current < last) addPageButton("下一页", current + 1);
 }
-
-function navigatePage(page) {
-  const activeTab = document.querySelector(".tab.active").getAttribute("data-tab");
-  if (activeTab === "my") {
-    loadMyCourses(page);
-  } else {
-    doSearch(page);
-  }
+function addPageButton(label, page) {
+  const button = document.createElement("button");
+  button.className = "page-btn";
+  button.textContent = label;
+  button.onclick = () => navigatePage(page);
+  byId("pagination").append(button);
 }
-
 function selectCourse(courseId) {
-  document.getElementById("courseId").value = courseId;
-  document.getElementById("searchResults").innerHTML = `<p class="search-hint">\u5df2\u9009\u62e9\u8bfe\u7a0b ID: ${courseId}</p>`;
-  document.getElementById("pagination").innerHTML = "";
-  // 自动触发获取课程信息
+  byId("courseId").value = String(courseId);
+  showResult(`已选择课程 ID: ${courseId}`);
+  byId("pagination").replaceChildren();
   fetchCourseNumber();
 }
 
-// 回车键搜索
-document.addEventListener("DOMContentLoaded", () => {
-  const searchInput = document.getElementById("searchKeyword");
-  if (searchInput) {
-    searchInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        doSearch();
-      }
+async function fetchCourseNumber() {
+  const courseList = byId("courseList");
+  courseList.replaceChildren();
+  try {
+    const response = await fetch("/get_course", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ platform: platform(), course_id: byId("courseId").value,
+                             auth: byId("auth").value }),
     });
-  }
-});
-
-// Implement the logic to fetch course number and handle form submission
-function fetchCourseNumber() {
-  document.getElementById("courseList").innerHTML = '<li>\u52a0\u8f7d\u4e2d...</li>';
-  fetch(`/get_course?course_id=${document.getElementById("courseId").value}&auth=${document.getElementById("auth").value}`)
-    .then((response) => response.json())
-    .then((data) => {
-      console.log(data);
-      if (data.code && data.code == 403) {
-        document.getElementById("auth_prompt").innerHTML = data.msg;
-        alert(data.msg);
-      }
-      document.getElementById("courseList").innerHTML = ``;
-      document.getElementById("courseName11").innerHTML = `\u8bfe\u7a0b\u540d: <b>${data.courseName == "" ? "\u672a\u77e5" : data.courseName
-        }</b>`;
-      document.getElementById("professor11").innerHTML = `\u8001\u5e08: <b>${data.professor == "" ? "\u672a\u77e5" : data.professor
-        }</b>`;
-      let courseListHTML = "";
-      for (let i = 0; i < data.videoList.length; i++) {
-        courseListHTML += `<li data-value="${i}">${data.videoList[i].title}</li>`;
-      }
-      document.getElementById("courseList").innerHTML = courseListHTML;
-      document.querySelectorAll("#courseList li").forEach((item) => {
-        item.addEventListener("click", () => {
-          item.classList.toggle("selected");
-        });
-      });
-    })
-    .catch((error) => console.error("Error:", error));
+    byId("auth").value = "";
+    const data = await response.json();
+    if (!response.ok || data.code !== 0) { byId("auth_prompt").textContent = data.msg || "课程读取失败"; return; }
+    byId("courseName11").textContent = `课程名: ${data.courseName || "未知"}`;
+    byId("professor11").textContent = `老师: ${data.professor || "未知"}`;
+    (data.videoList || []).forEach((lesson, index) => {
+      const item = document.createElement("li");
+      item.dataset.value = String(index);
+      item.textContent = `${lesson.title || "未命名课次"}${lesson.status_label ? ` (${lesson.status_label})` : ""}`;
+      item.onclick = () => item.classList.toggle("selected");
+      courseList.append(item);
+    });
+  } catch (error) { byId("auth_prompt").textContent = `课程读取失败: ${error}`; }
 }
 
-document.getElementById("taskForm").onsubmit = function (event) {
+byId("taskForm").onsubmit = async (event) => {
   event.preventDefault();
-  let courseId = document.getElementById("courseId").value;
-  if (courseId.trim() == "") {
-    alert("课程名不能为空");
-    return;
+  const courseId = byId("courseId").value.trim();
+  const selected = Array.from(byId("courseList").querySelectorAll("li.selected"), (li) => li.dataset.value);
+  const tracks = Array.from(byId("aitaTracks").querySelectorAll("input:checked"), (input) => input.value);
+  if (!courseId || !selected.length || (platform() === "aita" && !tracks.length)) {
+    alert("请选择课程、课次及至少一个下载轨道"); return;
   }
-  let downloadType = document.getElementById("downloadType").value;
-  let downloadAudio = document.getElementById("downloadAudio").value;
-  let selected_index = [];
-  let courseList = document.getElementById("courseList");
-  for (let i = 0; i < courseList.childNodes.length; i++) {
-    let child = courseList.childNodes[i];
-    if (child.className == "selected") {
-      selected_index.push(child.getAttribute("data-value"));
-    }
-  }
-  let course_number = selected_index.join(",");
-  fetch("/new_task", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      course_id: courseId.trim(),
-      course_number: course_number,
-      download_version: downloadType,
-      download_audio: downloadAudio
-    }),
-  })
-    .then((response) => response.json())
-    .then((data) => {
-      console.log(data);
-      document.getElementById("taskPopup").style.display = "none";
-    })
-    .catch((error) => console.error("Error:", error));
+  try {
+    const response = await fetch("/new_task", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ platform: platform(), course_id: courseId, course_number: selected.join(","),
+        tracks: tracks.join(","), download_version: byId("downloadType").value,
+        download_audio: byId("downloadAudio").value }) });
+    const data = await response.json();
+    if (!response.ok || data.status !== "success") { alert(data.msg || "创建任务失败"); return; }
+    byId("taskPopup").style.display = "none";
+  } catch (error) { alert(`创建任务失败: ${error}`); }
 };
 
-function getDownloadStatusText(task_obj) {
-  const merge_status = task_obj["merge_status"];
-  const cur = task_obj["cur"];
-  const tot = task_obj["tot"];
-  const cancel = task_obj["canceled"];
-  if (cancel) {
-    return "已取消";
-  }
-  if (merge_status === -1) return "下载未完成，请检查后重试";
-  if (merge_status == 0) {
-    if (cur == 0) {
-      return "等待中...";
-    } else {
-      return `下载中...(${((cur / tot) * 100).toFixed(2)} %)`;
-    }
-  } else if (merge_status == 1) {
-    return "合并视频中...";
-  } else if (merge_status == 2) {
-    return "已完成";
-  } else {
-    return "未知状态";
-  }
+function getDownloadStatusText(task) {
+  if (task.canceled) return "已取消";
+  if (task.merge_status === -1) return `失败：${task.error || "下载进程失败"}`;
+  if (task.merge_status === 2) return "已完成";
+  if (task.merge_status === 1) return "合并视频中...";
+  return task.cur && task.tot ? `下载中...(${(100 * task.cur / task.tot).toFixed(1)}%)` : "等待中...";
 }
-
-function cancelTask(btn) {
-  let uuid = btn.getAttribute("data-task-uuid");
-  console.log(uuid);
-  fetch(`/kill_task?uuid=${uuid}`)
-    .then((response) => response.json())
-    .then((data) => {
-      console.log(data);
-      let remove_node = document.getElementById(`${uuid}-task`);
-      if (remove_node != null) {
-        remove_node.parentNode.removeChild(remove_node);
-      }
-    })
-    .catch((error) => console.error("Error:", error));
+async function cancelTask(button) {
+  const id = button.dataset.taskUuid;
+  await fetch(`/kill_task?uuid=${encodeURIComponent(id)}`);
 }
-
-setInterval(() => {
-  const addElement = (task_obj) => {
-    if (task_obj["canceled"]) {
-      return;
-    }
-    const download_version =
-      task_obj["download_type"] == 2 ? "电脑屏幕" : "摄像头";
-    const html = `
-      <div class="task" id="${task_obj["uuid"]}-task">
-        <div class="task-info">
-          <span>${task_obj["name"]}（${download_version}）</span>
-          <div class="status-container">
-            <span class="status" id="${task_obj["uuid"]
-      }-status">${getDownloadStatusText(task_obj)}</span>
-            <button class="cancel-btn" data-task-uuid="${task_obj["uuid"]
-      }" onclick="cancelTask(this);">×</button>
-          </div>
-        </div>
-        <div class="progress-bar">
-          <div class="progress" id="${task_obj["uuid"]}-progress"></div>
-        </div>
-      </div>
-    `;
-    let taskList = document.getElementById("taskList");
-    taskList.innerHTML = html + taskList.innerHTML;
-  };
-  const updateElement = (task_obj) => {
-    const uuid = task_obj["uuid"];
-    const status_ele = document.getElementById(`${task_obj["uuid"]}-status`);
-    const progress_ele = document.getElementById(
-      `${task_obj["uuid"]}-progress`
-    );
-    status_ele.innerText = getDownloadStatusText(task_obj);
-    const progress = task_obj["tot"] ? (100 * task_obj["cur"]) / task_obj["tot"] : 0;
-    progress_ele.style.width = `${progress.toFixed(2)}%`;
-  };
-  const removeCanceledElement = (uuid_arr) => {
-    let all_task_elem = document.getElementsByClassName("task");
-    for (let i = 0; i < all_task_elem.length; i++) {
-      const uuid = all_task_elem[i].getAttribute("id").replace("-task", "");
-      if (!uuid_arr.includes(uuid)) {
-        all_task_elem[i].parentNode.removeChild(all_task_elem[i]);
+async function refreshTasks() {
+  try {
+    const tasks = await (await fetch("/get_status")).json();
+    const list = byId("taskList");
+    const seen = new Set();
+    tasks.forEach((task) => {
+      seen.add(task.uuid);
+      let row = document.getElementById(`${task.uuid}-task`);
+      if (!row) {
+        row = document.createElement("div");
+        row.className = "task";
+        row.id = `${task.uuid}-task`;
+        const title = document.createElement("span"); title.className = "task-title";
+        const status = document.createElement("span"); status.className = "status";
+        const button = document.createElement("button"); button.textContent = "×";
+        button.className = "cancel-btn"; button.dataset.taskUuid = task.uuid;
+        button.onclick = () => cancelTask(button);
+        const bar = document.createElement("div"); bar.className = "progress-bar";
+        const progress = document.createElement("div"); progress.className = "progress";
+        bar.append(progress); row.append(title, status, button, bar); list.prepend(row);
       }
-    }
-  }
-  fetch("/get_status")
-    .then((response) => response.json())
-    .then((data) => {
-      // console.log(data);
-      let uuid_arr = [];
-      for (let i = 0; i < data.length; i++) {
-        const uuid = data[i]["uuid"];
-        if (!data[i]["canceled"]) {
-          uuid_arr.push(uuid);
-        }
-        let exist_ele = document.getElementById(`${uuid}-task`);
-        if (exist_ele == null) {
-          addElement(data[i]);
-        } else {
-          updateElement(data[i]);
-        }
-      }
-      removeCanceledElement(uuid_arr);
-    })
-    .catch((error) => console.error("Error:", error));
-}, 1000);
-
-const listItems = document.querySelectorAll("#courseList li");
-listItems.forEach((item) => {
-  item.addEventListener("click", () => {
-    item.classList.toggle("selected");
-  });
-});
-
-function selectAll(select) {
-  let list = document.getElementById("courseList");
-  for (let i = 0; i < list.childNodes.length; i++) {
-    list.childNodes[i].className = select ? "selected" : "";
-  }
+      row.querySelector(".task-title").textContent = `${task.name}（${task.provider === "aita" ? "AITA" : "旧延河"}）`;
+      row.querySelector(".status").textContent = getDownloadStatusText(task);
+      row.querySelector(".progress").style.width = task.tot ? `${Math.min(100, 100 * task.cur / task.tot)}%` : "0%";
+    });
+    list.querySelectorAll(".task").forEach((row) => {
+      if (!seen.has(row.id.replace(/-task$/, ""))) row.remove();
+    });
+  } catch (error) { console.error("任务状态读取失败", error); }
 }
+setInterval(refreshTasks, 1000);
+function selectAll(select) { byId("courseList").querySelectorAll("li").forEach((li) => li.classList.toggle("selected", select)); }
 
 async function ssoLogin() {
-  const btn = event.target;
-  btn.disabled = true;
-  btn.textContent = "登录中(可能弹浏览器)...";
-  let timer = setTimeout(() => {
-    btn.textContent = "请在弹出的浏览器中完成登录...";
-  }, 10000);
+  const button = document.activeElement;
+  button.disabled = true;
+  button.textContent = "登录中...";
   try {
-    const res = await fetch("/sso_login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ course_id: document.getElementById("courseId").value }),
-    }).then((r) => r.json());
-    clearTimeout(timer);
-    if (res.code === 0) {
-      alert("SSO 登录成功 (auth.txt 已更新)");
-      document.getElementById("auth").value = "";
-      document.getElementById("auth").placeholder = "已通过 SSO 登录";
-    } else {
-      alert("SSO 登录结果: " + res.msg);
-    }
-  } catch (e) {
-    clearTimeout(timer);
-    alert("SSO 登录请求失败(可能超时): " + e);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "SSO 登录";
-  }
+    const response = await fetch("/sso_login", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ platform: platform(), course_id: byId("courseId").value,
+                             auth: byId("auth").value }) });
+    byId("auth").value = "";
+    const data = await response.json();
+    alert(data.msg || "登录完成");
+  } catch (error) { alert(`登录失败: ${error}`); }
+  finally { button.disabled = false; button.textContent = "SSO 登录"; }
 }
+byId("searchKeyword").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") { event.preventDefault(); doSearch(); }
+});

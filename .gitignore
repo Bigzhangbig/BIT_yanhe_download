@@ -13,6 +13,8 @@ release_*/
 .idea
 .DS_Store
 auth.txt
+aita-cookies.lwp
+aita-cookies.lwp.*
 .env
 .qoder/
 tencent_asr_transcribe.py

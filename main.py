@@ -1,9 +1,11 @@
 """BIT 延河课堂下载 CLI — 统一入口 (Textual TUI 优先，stdin 降级)。"""
 import os
 import sys
+import argparse
 
 import m3u8dl
 import utils
+from platforms import parse_course_reference, provider_for
 
 # 选择结果在 main_plain / main_tui → _do_download 间传递 (无 tty 走 plain，tty 走 TUI)。
 # 保留模块级状态而非 threading.local，单进程单用户 CLI 够用，且调用顺序固定。
@@ -12,17 +14,37 @@ _COURSE_NAME: str = ""
 _PROFESSOR: str = ""
 _SELECTED_VIDEOS: list = []
 _TRACKS: dict = {}  # {want_main, want_vga, want_bluetooth, want_main_audio, want_vga_audio}
+_PROVIDER = None
+
+TRACK_NAMES = ("main", "vga", "student", "bluetooth", "main_audio", "vga_audio")
 
 
-@utils.print_help
-def main_tui():
+def parse_tracks(value):
+    chosen = {part.strip() for part in value.split(",") if part.strip()}
+    unknown = chosen - set(TRACK_NAMES)
+    if not chosen or unknown:
+        raise ValueError(f"请选择轨道：{', '.join(TRACK_NAMES)}")
+    return {f"want_{name}": name in chosen for name in TRACK_NAMES}
+
+
+def cli_args(argv=None):
+    parser = argparse.ArgumentParser(description="BIT 延河课堂下载器")
+    parser.add_argument("course", nargs="?", help="课程 ID 或完整课程 URL")
+    parser.add_argument("--platform", choices=("yanhe", "aita"), default=None)
+    parser.add_argument("--tracks", help="逗号分隔：" + ",".join(TRACK_NAMES))
+    return parser.parse_args(argv)
+
+
+def main_tui(args=None):
     """Textual TUI 入口。"""
     import tui
 
     global _VIDEO_LIST, _COURSE_NAME, _PROFESSOR
-    global _SELECTED_VIDEOS, _TRACKS
+    global _SELECTED_VIDEOS, _TRACKS, _PROVIDER
 
-    app = tui.CourseApp()
+    args = args or cli_args()
+    app = tui.CourseApp(platform=args.platform, course_reference=args.course,
+                        provider=provider_for(args.platform) if args.platform else None)
     app.run()
     if app.result is None:
         # 用户取消 / 流程未完成 — 静默退出，与 curses 旧行为对齐
@@ -34,48 +56,56 @@ def main_tui():
         _SELECTED_VIDEOS,
         _TRACKS,
     ) = app.result
-    _do_download()
+    _PROVIDER = app.provider
+    if args.tracks:
+        _TRACKS = parse_tracks(args.tracks)
+    if _do_download():
+        raise SystemExit(1)
 
 
-@utils.print_help
-def main_plain():
+def main_plain(args=None):
     """stdin 文本交互 (无 tty 时降级用) — 简化为全选模式。"""
     global _VIDEO_LIST, _COURSE_NAME, _PROFESSOR
-    global _SELECTED_VIDEOS, _TRACKS
+    global _SELECTED_VIDEOS, _TRACKS, _PROVIDER
 
-    if len(sys.argv) == 1:
-        courseID = input("输 入 课 程 ID: ")
+    args = args or cli_args()
+    platform = args.platform or "yanhe"
+    courseID, sub_id = parse_course_reference(
+        args.course or input("输 入 课 程 ID 或 URL: "), platform)
+    _PROVIDER = provider_for(platform)
+
+    if platform == "aita":
+        if not _PROVIDER.ensure_auth():
+            raise RuntimeError("AITA 认证失败；可运行 auth_aita.py 登录或导入 cookie")
     else:
-        courseID = sys.argv[1]
+        if not utils.ensure_auth(courseID=courseID):
+            auth = input("。".join(utils.auth_prompt()))
+            utils.write_auth(auth)
+            if not utils.test_auth(courseID=courseID):
+                raise RuntimeError("身份验证失败")
 
-    if not utils.ensure_auth(courseID=courseID):
-        auth = input("。".join(utils.auth_prompt()))
-        utils.write_auth(auth)
-        if not utils.test_auth(courseID=courseID):
-            print("身份验证失败")
-            sys.exit()
-
-    _VIDEO_LIST, _COURSE_NAME, _PROFESSOR = utils.get_course_info(courseID=courseID)
+    _VIDEO_LIST, _COURSE_NAME, _PROFESSOR = _PROVIDER.get_course_info(courseID=courseID)
+    if sub_id:
+        _VIDEO_LIST = [lesson for lesson in _VIDEO_LIST if str(lesson.get("id")) == sub_id]
+        if not _VIDEO_LIST:
+            raise ValueError(f"课程中没有课次 {sub_id}")
     print(f"课 程 名: {_COURSE_NAME} ({len(_VIDEO_LIST)} 节)")
     for i, c in enumerate(_VIDEO_LIST):
         print(f"[{i}]: ", c["title"])
 
     # stdin 降级: 默认全选视频 + 全选轨 (双轨合并)
-    sel = input(
+    sel = "" if args.tracks else input(
         "选 择 课 程 编 号 (默 认 全 选, 用 逗 号 分 隔, 例 如: 0,2,4): "
     ).strip()
     if sel:
         _SELECTED_VIDEOS = [int(x) for x in sel.split(",") if x.strip()]
     else:
         _SELECTED_VIDEOS = list(range(len(_VIDEO_LIST)))
-    _TRACKS = {
-        "want_main": True,
-        "want_vga": True,
-        "want_bluetooth": True,
-        "want_main_audio": True,
-        "want_vga_audio": True,
-    }
-    _do_download()
+    _TRACKS = parse_tracks(args.tracks) if args.tracks else (
+        parse_tracks("main") if platform == "aita" else
+        parse_tracks("main,vga,bluetooth,main_audio,vga_audio"))
+    if _do_download():
+        raise SystemExit(1)
 
 
 def _do_download():
@@ -89,11 +119,12 @@ def _do_download():
         name = f"{_COURSE_NAME}-{_PROFESSOR}-{c['title']}"
         print(name)
         try:
-            _download_one(c, name)
+            _download_one(c, name, tracks=_TRACKS, client=_PROVIDER)
         except Exception as e:
             print(e)
             fail.append(name)
-            input(f"下载 {name} 失败，按回车键开始下一个")
+            if sys.stdin.isatty():
+                input(f"下载 {name} 失败，按回车键开始下一个")
 
     if fail:
         print("以下视频下载失败:")
@@ -101,9 +132,10 @@ def _do_download():
             print(f)
     else:
         print("下载结束")
+    return fail
 
 
-def _download_one(c, name):
+def _download_one(c, name, tracks=None, client=None):
     """单条视频下载 — 自由组合 want_main/want_vga/want_bluetooth/want_main_audio/want_vga_audio。
 
     - 0 视频 (want_main=want_vga=False) → 只下音频到 output/<课程名>-audio/，每路 .aac 独立
@@ -115,11 +147,15 @@ def _download_one(c, name):
     - 音频轨 want_main_audio / want_vga_audio 只在合并 mkv 时或 0 视频时生效
     """
     name = utils.sanitize_filename(name)
-    want_main = _TRACKS["want_main"]
-    want_vga = _TRACKS["want_vga"]
-    want_bluetooth = _TRACKS["want_bluetooth"]
-    want_main_audio = _TRACKS["want_main_audio"]
-    want_vga_audio = _TRACKS["want_vga_audio"]
+    tracks = tracks or _TRACKS
+    if c.get("provider") == "aita":
+        from aita_download import download_lesson
+        return download_lesson(c, name, tracks, client=client or provider_for("aita"))
+    want_main = tracks["want_main"]
+    want_vga = tracks["want_vga"]
+    want_bluetooth = tracks["want_bluetooth"]
+    want_main_audio = tracks["want_main_audio"]
+    want_vga_audio = tracks["want_vga_audio"]
 
     # 0 视频分支: 只下音频, 选几路就几个独立 .aac 文件
     if not (want_main or want_vga):
@@ -201,14 +237,16 @@ def _download_one(c, name):
 
 def main():
     """统一入口：优先 Textual TUI，非 tty 降级到 stdin 交互。"""
-    if not sys.stdout.isatty():
-        main_plain()
+    args = cli_args()
+    if not sys.stdout.isatty() or (args.course and args.tracks):
+        main_plain(args)
         return
     try:
-        main_tui()
-    except Exception:
+        main_tui(args)
+    except (ImportError, RuntimeError) as exc:
         # Textual 在无终端 / 渲染失败 / 任何异常时降级到 stdin
-        main_plain()
+        print(f"TUI 不可用，切换文本模式: {exc}", file=sys.stderr)
+        main_plain(args)
 
 
 if __name__ == "__main__":

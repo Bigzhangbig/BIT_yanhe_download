@@ -1,0 +1,407 @@
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+
+from aita_download import download_file, download_lesson
+
+
+PAYLOAD = b"AITA media bytes " * 2048
+
+
+class MediaHandler(http.server.BaseHTTPRequestHandler):
+    requests = []
+    files = {}
+    missing_paths = set()
+
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        self.requests.append((self.path, self.headers.get("Range"), self.headers.get("Authorization")))
+        path = self.path.split("?", 1)[0]
+        if path == "/missing.m3u8" or path in self.missing_paths:
+            self.send_error(404)
+            return
+        if path in self.files:
+            body = self.files[path]
+            mime = "application/vnd.apple.mpegurl" if path.endswith(".m3u8") else "video/mp4"
+        elif path == "/html":
+            body = b"<html>login</html>"
+            mime = "text/html"
+        else:
+            body = PAYLOAD * 40 if path == "/big" else PAYLOAD
+            mime = "video/mp4"
+        range_header = self.headers.get("Range")
+        if range_header and path not in ("/ignore", "/html"):
+            offset = int(range_header.removeprefix("bytes=").split("-", 1)[0])
+            if path == "/wrong":
+                offset += 1
+            end = min(len(body) - 1, offset + 999) if path == "/capped" else len(body) - 1
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {offset}-{end}/{len(body)}")
+            self.send_header("Content-Length", str(end - offset + 1))
+            self.send_header("Content-Type", mime)
+            self.end_headers()
+            self.wfile.write(body[offset:end + 1])
+            return
+        if path == "/capped":
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes 0-999/{len(body)}")
+            self.send_header("Content-Length", "1000")
+            self.send_header("Content-Type", mime)
+            self.end_headers()
+            self.wfile.write(body[:1000])
+            return
+        self.send_response(200)
+        if path != "/no-length":
+            self.send_header("Content-Length", str(len(body) + (100 if path == "/short" else 0)))
+        self.send_header("Content-Type", mime)
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class DownloadFileTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MediaHandler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.origin = f"http://127.0.0.1:{cls.server.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        MediaHandler.requests.clear()
+        MediaHandler.missing_paths.clear()
+        self.dest = Path(self.tmp.name) / "clip.mp4"
+
+    def test_downloads_real_bytes_without_credentials(self):
+        self.assertEqual(download_file(self.origin + "/media", self.dest), str(self.dest))
+        self.assertEqual(self.dest.read_bytes(), PAYLOAD)
+        self.assertIsNone(MediaHandler.requests[0][2])
+
+    def test_large_file_reports_progress_before_completion(self):
+        events = []
+        download_file(self.origin + "/big", self.dest, progress_callback=lambda *args: events.append(args))
+        self.assertGreater(len(events), 1)
+        self.assertLess(events[0][0], self.dest.stat().st_size)
+
+    def test_missing_content_length_is_not_published(self):
+        with self.assertRaisesRegex(Exception, "长度|Content-Length"):
+            download_file(self.origin + "/no-length", self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_resumes_206_from_matching_partial(self):
+        url = self.origin + "/media"
+        Path(str(self.dest) + ".part").write_bytes(PAYLOAD[:100])
+        Path(str(self.dest) + ".part.source").write_text(hashlib.sha256(url.encode()).hexdigest())
+        download_file(url, self.dest)
+        self.assertEqual(self.dest.read_bytes(), PAYLOAD)
+        self.assertIn(("/media", "bytes=100-", None), MediaHandler.requests)
+
+    def test_server_capped_206_retrieves_all_ranges(self):
+        download_file(self.origin + "/capped", self.dest)
+        self.assertEqual(self.dest.read_bytes(), PAYLOAD)
+        self.assertGreater(len(MediaHandler.requests), 2)
+
+    def test_ignored_range_restarts_without_duplicate_bytes(self):
+        url = self.origin + "/ignore"
+        Path(str(self.dest) + ".part").write_bytes(PAYLOAD[:100])
+        Path(str(self.dest) + ".part.source").write_text(hashlib.sha256(url.encode()).hexdigest())
+        download_file(url, self.dest)
+        self.assertEqual(self.dest.read_bytes(), PAYLOAD)
+
+    def test_wrong_range_rejected(self):
+        url = self.origin + "/wrong"
+        Path(str(self.dest) + ".part").write_bytes(PAYLOAD[:100])
+        Path(str(self.dest) + ".part.source").write_text(hashlib.sha256(url.encode()).hexdigest())
+        with self.assertRaisesRegex(Exception, "Range|续传"):
+            download_file(url, self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_short_and_html_responses_rejected(self):
+        for suffix in ("short", "html"):
+            with self.subTest(suffix=suffix), self.assertRaises(Exception):
+                download_file(self.origin + "/" + suffix, self.dest)
+            self.assertFalse(self.dest.exists())
+
+    def test_existing_file_is_verified_and_different_url_cannot_reuse_name(self):
+        url = self.origin + "/media"
+        download_file(url, self.dest)
+        self.dest.write_bytes(b"corrupted")
+        with self.assertRaisesRegex(Exception, "校验|损坏"):
+            download_file(url, self.dest)
+        self.dest.write_bytes(PAYLOAD)
+        with self.assertRaisesRegex(Exception, "来源|URL"):
+            download_file(self.origin + "/other", self.dest)
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
+class LessonTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        DownloadFileTests.setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        DownloadFileTests.tearDownClass()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        MediaHandler.missing_paths.clear()
+        self.clip = self.root / "sample.mp4"
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=10:d=1", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "mpeg4", "-c:a", "aac", "-shortest", str(self.clip)], check=True)
+        MediaHandler.files["/sample.mp4"] = self.clip.read_bytes()
+
+    def lesson(self):
+        return {"provider": "aita", "course_id": "C/1", "id": "S/2", "title": "../课次"}
+
+    def test_two_segments_and_student_are_valid_and_ordered(self):
+        class Client:
+            def get_lesson_media(_self, course_id, sub_id):
+                url = DownloadFileTests.origin + "/sample.mp4"
+                return {"main": [{"url": url, "duration": 1, "start_time": 20}, {"url": url, "duration": 1, "start_time": 10}], "vga": [], "student": [{"url": url, "duration": 1, "start_time": 0}], "audio": []}
+        states = []
+        result = download_lesson(self.lesson(), "../危险课程", {"want_main": True, "want_student": True}, output_root=self.root / "out", client=Client(), progress_callback=lambda *a: states.append(a))
+        self.assertEqual(len(result), 2)
+        self.assertTrue(all(Path(p).resolve().is_relative_to((self.root / "out").resolve()) for p in result))
+        durations = [float(json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", p]))["format"]["duration"]) for p in result]
+        self.assertTrue(any(d > 1.8 for d in durations), durations)
+        self.assertEqual(states[-1][2], 2)
+
+    def test_numeric_start_times_sort_numerically(self):
+        red = self.root / "red.mp4"
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64:r=10:d=1", "-c:v", "mpeg4", str(red)], check=True)
+        MediaHandler.files["/red.mp4"] = red.read_bytes()
+        class Client:
+            def get_lesson_media(_self, *_args):
+                origin = DownloadFileTests.origin
+                return {"main": [{"url": origin + "/sample.mp4", "duration": 1, "start_time": 10}, {"url": origin + "/red.mp4", "duration": 1, "start_time": 2}], "vga": [], "student": [], "audio": []}
+        output = download_lesson(self.lesson(), "课程", {"want_main": True}, output_root=self.root / "out", client=Client())[0]
+        frame = subprocess.check_output(["ffmpeg", "-v", "error", "-i", output, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        self.assertGreater(frame[0], frame[2])  # red before blue
+
+    def test_hls_success_and_two_video_merge_with_audio(self):
+        playlist = self.root / "live.m3u8"
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(self.clip), "-c:v", "libx264", "-c:a", "copy", "-hls_time", "0.5", "-hls_segment_filename", str(self.root / "seg%d.ts"), str(playlist)], check=True)
+        MediaHandler.files["/live.m3u8"] = playlist.read_bytes()
+        MediaHandler.files["/vod4"] = playlist.read_bytes()
+        for segment in self.root.glob("seg*.ts"):
+            MediaHandler.files["/" + segment.name] = segment.read_bytes()
+        class Client:
+            def get_lesson_media(_self, *_args):
+                origin = DownloadFileTests.origin
+                return {"main": [{"url": origin + "/vod4", "duration": 1, "start_time": 0}], "vga": [{"url": origin + "/sample.mp4", "duration": 1, "start_time": 0}], "student": [], "audio": [{"url": origin + "/sample.mp4", "duration": 1, "start_time": 0}]}
+        states = []
+        result = download_lesson(self.lesson(), "课程", {"want_main": True, "want_vga": True, "want_bluetooth": True, "want_main_audio": True, "want_vga_audio": True}, output_root=self.root / "out", client=Client(), progress_callback=lambda *args: states.append(args))
+        self.assertTrue(any(0 < event[0] < 1 for event in states), states)
+        self.assertEqual(len(result), 1)
+        data = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", result[0]]))
+        kinds = [s["codec_type"] for s in data["streams"]]
+        self.assertEqual(kinds.count("video"), 2)
+        self.assertEqual(kinds.count("audio"), 3)
+        self.assertTrue(Path(result[0] + ".source.json").is_file())
+        self.assertEqual(download_lesson(self.lesson(), "课程", {"want_main": True, "want_vga": True, "want_bluetooth": True, "want_main_audio": True, "want_vga_audio": True}, output_root=self.root / "out", client=Client()), result)
+        class Cancelled(Exception):
+            pass
+        cancelled_states = []
+        def cancel_on_progress(*event):
+            cancelled_states.append(event)
+            if 0 < event[0] < 1:
+                raise Cancelled()
+        with self.assertRaises(Cancelled):
+            download_lesson(self.lesson(), "课程", {"want_main": True}, output_root=self.root / "cancel",
+                            client=Client(), progress_callback=cancel_on_progress)
+        self.assertFalse(any(event[2] == 2 for event in cancelled_states))
+        self.assertFalse(list((self.root / "cancel").rglob("main-001.mp4")))
+
+    def test_multiple_bluetooth_segments_are_adts(self):
+        aac = self.root / "sound.aac"
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(self.clip), "-vn", "-c:a", "copy", str(aac)], check=True)
+        MediaHandler.files["/sound.aac"] = aac.read_bytes()
+        class Client:
+            def get_lesson_media(_self, *_args):
+                item = {"url": DownloadFileTests.origin + "/sound.aac", "duration": 1, "start_time": 0}
+                return {"main": [], "vga": [], "student": [], "audio": [item, dict(item, start_time=1)]}
+        output = download_lesson(self.lesson(), "课程", {"want_bluetooth": True}, output_root=self.root / "out", client=Client())[0]
+        data = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=format_name,duration", "-of", "json", output]))
+        self.assertEqual(data["format"]["format_name"], "aac")
+        self.assertGreater(float(data["format"]["duration"]), 1.8)
+        self.assertTrue(Path(output + ".source.json").is_file())
+        self.assertEqual(download_lesson(self.lesson(), "课程", {"want_bluetooth": True}, output_root=self.root / "out", client=Client()), [output])
+
+    def test_remuxed_aac_has_record_and_second_lesson_run_reuses_it(self):
+        aac = self.root / "sound.aac"
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(self.clip), "-vn", "-c:a", "copy", str(aac)], check=True)
+        MediaHandler.files["/repeat.aac"] = aac.read_bytes()
+        class Client:
+            def get_lesson_media(_self, *_args):
+                return {"main": [], "vga": [], "student": [], "audio": [{"url": DownloadFileTests.origin + "/repeat.aac", "duration": 1, "start_time": 42}]}
+        args = (self.lesson(), "课程", {"want_bluetooth": True})
+        first = download_lesson(*args, output_root=self.root / "out", client=Client())
+        target = Path(first[0])
+        self.assertTrue(Path(str(target) + ".source.json").is_file())
+        original = target.read_bytes()
+        second = download_lesson(*args, output_root=self.root / "out", client=Client())
+        self.assertEqual(second, first)
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_legacy_aac_backfill_requires_verified_identical_source(self):
+        aac = self.root / "sound.aac"
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(self.clip), "-vn", "-c:a", "copy", str(aac)], check=True)
+        MediaHandler.files["/legacy.aac"] = aac.read_bytes()
+        class Client:
+            def get_lesson_media(_self, *_args):
+                return {"main": [], "vga": [], "student": [], "audio": [{"url": DownloadFileTests.origin + "/legacy.aac", "duration": 1, "start_time": 42}]}
+        args = (self.lesson(), "课程", {"want_bluetooth": True})
+        target = Path(download_lesson(*args, output_root=self.root / "out", client=Client())[0])
+        record = Path(str(target) + ".source.json")
+        record.unlink(missing_ok=True)  # Simulate the old version's missing transformed-output record.
+        self.assertEqual(download_lesson(*args, output_root=self.root / "out", client=Client())[0], str(target))
+        self.assertTrue(record.is_file())
+        record.unlink()
+        target.write_bytes(b"unrelated user data")
+        with self.assertRaisesRegex(Exception, "来源|校验|验证"):
+            download_lesson(*args, output_root=self.root / "out", client=Client())
+        self.assertEqual(target.read_bytes(), b"unrelated user data")
+
+    def test_hls_aac_second_lesson_run_reuses_verified_output(self):
+        playlist = self.root / "audio.m3u8"
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(self.clip), "-vn", "-c:a", "copy", "-hls_time", "0.5", "-hls_segment_filename", str(self.root / "aud%d.ts"), str(playlist)], check=True)
+        MediaHandler.files["/audio-vod4"] = playlist.read_bytes()
+        for segment in self.root.glob("aud*.ts"):
+            MediaHandler.files["/" + segment.name] = segment.read_bytes()
+        class Client:
+            def get_lesson_media(_self, *_args):
+                return {"main": [], "vga": [], "student": [], "audio": [{"url": DownloadFileTests.origin + "/audio-vod4", "duration": 1, "start_time": 42}]}
+        args = (self.lesson(), "课程", {"want_bluetooth": True})
+        first = download_lesson(*args, output_root=self.root / "out", client=Client())
+        self.assertTrue(Path(str(first[0]) + ".source.json").is_file())
+        self.assertEqual(download_lesson(*args, output_root=self.root / "out", client=Client()), first)
+
+    def test_missing_requested_track_does_not_report_complete(self):
+        class Client:
+            def get_lesson_media(_self, *_args):
+                return {"main": [], "vga": [], "student": [], "audio": []}
+        states = []
+        with self.assertRaisesRegex(Exception, "摄像头|main"):
+            download_lesson(self.lesson(), "课程", {"want_main": True}, output_root=self.root / "out", client=Client(), progress_callback=lambda *a: states.append(a))
+        self.assertFalse(any(s[2] == 2 for s in states))
+
+    def test_cross_source_audio_selection_creates_aac_outputs(self):
+        url = DownloadFileTests.origin + "/sample.mp4"
+        class Client:
+            def get_lesson_media(_self, *_args):
+                item = {"url": url, "duration": 1, "start_time": 42}
+                return {"main": [item], "vga": [item], "student": [item], "audio": []}
+        combinations = [
+            ({"want_student": True, "want_main_audio": True}, {"student-001.mp4", "main-audio.aac"}),
+            ({"want_main": True, "want_vga_audio": True}, {"main-001.mp4", "vga-audio.aac"}),
+            ({"want_vga": True, "want_main_audio": True}, {"vga-001.mp4", "main-audio.aac"}),
+            ({"want_main": True, "want_main_audio": True}, {"main-001.mp4"}),
+            ({"want_main": True, "want_student": True, "want_main_audio": True},
+             {"main-001.mp4", "student-001.mp4"}),
+            ({"want_student": True, "want_main_audio": True, "want_vga_audio": True},
+             {"student-001.mp4", "main-audio.aac", "vga-audio.aac"}),
+        ]
+        for index, (tracks, expected) in enumerate(combinations):
+            with self.subTest(tracks=tracks):
+                states = []
+                output = download_lesson(self.lesson(), "课程", tracks, output_root=self.root / f"out-{index}",
+                                         client=Client(), progress_callback=lambda *event: states.append(event))
+                self.assertEqual({Path(path).name for path in output}, expected)
+                for path in output:
+                    data = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries",
+                                                               "stream=codec_type", "-of", "json", path]))
+                    stream_types = {stream["codec_type"] for stream in data["streams"]}
+                    self.assertIn("audio" if path.endswith(".aac") else "video", stream_types)
+                self.assertEqual(states[-1][2], 2)
+
+    def test_cross_source_audio_missing_media_or_embedded_stream_never_completes(self):
+        silent = self.root / "silent.mp4"
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "color=c=black:s=64x64:r=10:d=1", "-c:v", "mpeg4", str(silent)], check=True)
+        MediaHandler.files["/silent.mp4"] = silent.read_bytes()
+        student = {"url": DownloadFileTests.origin + "/sample.mp4", "duration": 1, "start_time": 42}
+        class Client:
+            def __init__(_self, main, vga=None):
+                _self.main = main
+                _self.vga = vga or []
+            def get_lesson_media(_self, *_args):
+                return {"main": _self.main, "vga": _self.vga, "student": [student], "audio": []}
+        for index, (main, expected_error) in enumerate((([], "摄像头|main"),
+                                                          ([{"url": DownloadFileTests.origin + "/silent.mp4",
+                                                             "duration": 1, "start_time": 42}], "音轨|audio"))):
+            with self.subTest(index=index):
+                states = []
+                with self.assertRaisesRegex(Exception, expected_error):
+                    download_lesson(self.lesson(), "课程", {"want_student": True, "want_main_audio": True},
+                                    output_root=self.root / f"missing-{index}", client=Client(main),
+                                    progress_callback=lambda *event: states.append(event))
+                self.assertFalse(any(state[2] == 2 for state in states))
+        states = []
+        with self.assertRaisesRegex(Exception, "屏幕|vga"):
+            download_lesson(self.lesson(), "课程", {"want_main": True, "want_vga_audio": True},
+                            output_root=self.root / "missing-vga", client=Client([student]),
+                            progress_callback=lambda *event: states.append(event))
+        self.assertFalse(any(state[2] == 2 for state in states))
+        states = []
+        with self.assertRaisesRegex(Exception, "音轨|audio"):
+            download_lesson(self.lesson(), "课程", {"want_main": True, "want_main_audio": True},
+                            output_root=self.root / "silent-own", client=Client([{"url": DownloadFileTests.origin + "/silent.mp4",
+                                                                             "duration": 1, "start_time": 42}]),
+                            progress_callback=lambda *event: states.append(event))
+        self.assertFalse(any(state[2] == 2 for state in states))
+
+    def test_hls_missing_is_clear_failure(self):
+        class Client:
+            def get_lesson_media(_self, *_args):
+                return {"main": [{"url": DownloadFileTests.origin + "/missing.m3u8", "duration": 1, "start_time": 0}], "vga": [], "student": [], "audio": []}
+        with self.assertRaisesRegex(Exception, "HLS|播放|404"):
+            download_lesson(self.lesson(), "课程", {"want_main": True}, output_root=self.root / "out", client=Client())
+
+    def test_hls_missing_middle_segment_never_completes(self):
+        playlist = self.root / "gapped.m3u8"
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "color=c=blue:s=64x64:r=10:d=3", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                        "-c:v", "libx264", "-g", "10", "-keyint_min", "10", "-sc_threshold", "0",
+                        "-c:a", "aac", "-hls_time", "1", "-hls_playlist_type", "vod",
+                        "-hls_segment_filename", str(self.root / "gap%d.ts"), str(playlist)], check=True)
+        segments = sorted(self.root.glob("gap*.ts"))
+        self.assertGreaterEqual(len(segments), 3)
+        MediaHandler.files["/gapped.m3u8"] = playlist.read_bytes()
+        for segment in segments:
+            MediaHandler.files["/" + segment.name] = segment.read_bytes()
+        MediaHandler.missing_paths.add("/" + segments[1].name)
+        class Client:
+            def get_lesson_media(_self, *_args):
+                return {"main": [{"url": DownloadFileTests.origin + "/gapped.m3u8",
+                                  "duration": 3, "start_time": 0}], "vga": [], "student": [], "audio": []}
+        states = []
+        with self.assertRaisesRegex(Exception, "HLS|片段|播放") as caught:
+            download_lesson(self.lesson(), "课程", {"want_main": True}, output_root=self.root / "out",
+                            client=Client(), progress_callback=lambda *event: states.append(event))
+        self.assertTrue(any(path.split("?", 1)[0] in MediaHandler.missing_paths
+                            for path, *_ in MediaHandler.requests))
+        self.assertNotIn("gapped.m3u8", str(caught.exception))
+        self.assertFalse(any(state[2] == 2 for state in states))
+        self.assertFalse(list((self.root / "out").rglob("main-001.mp4")))
+
+
+if __name__ == "__main__":
+    unittest.main()
