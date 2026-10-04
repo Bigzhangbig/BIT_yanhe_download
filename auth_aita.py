@@ -6,12 +6,11 @@ import argparse
 import json
 import tempfile
 import time
-from http.cookiejar import LWPCookieJar, MozillaCookieJar
 from pathlib import Path
 
 import requests
 
-from aita_client import AitaAuthError, AitaClient
+from aita_client import AitaAuthError, AitaClient, aita_domain as _aita_domain, load_cookie_jar
 
 
 LOGIN_URL = "https://aita.yanhekt.cn/yjlogin"
@@ -24,18 +23,10 @@ def _browser_cookies(path: Path):
         payload = None
     if isinstance(payload, dict) and isinstance(payload.get("cookies"), list):
         return _cookie_records(payload["cookies"])
-    jar_type = MozillaCookieJar if path.read_bytes().startswith(b"# Netscape HTTP Cookie File") else LWPCookieJar
-    jar = jar_type(str(path))
     try:
-        jar.load(ignore_discard=True, ignore_expires=True)
+        return load_cookie_jar(path)
     except (OSError, ValueError):
         raise AitaAuthError("导入文件不是可读取的浏览器状态或 cookie jar") from None
-    return jar
-
-
-def _aita_domain(value: str) -> bool:
-    domain = str(value).lower()
-    return domain in {".yanhekt.cn", "aita.yanhekt.cn", ".aita.yanhekt.cn"}
 
 
 def _expires(value):

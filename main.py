@@ -5,7 +5,15 @@ import argparse
 
 import m3u8dl
 import utils
-from platforms import parse_course_reference, provider_for
+from platforms import (
+    AITA,
+    YANHE,
+    TRACK_NAMES,
+    filter_lessons,
+    parse_course_reference,
+    parse_tracks,
+    provider_for,
+)
 
 # 选择结果在 main_plain / main_tui → _do_download 间传递 (无 tty 走 plain，tty 走 TUI)。
 # 保留模块级状态而非 threading.local，单进程单用户 CLI 够用，且调用顺序固定。
@@ -13,24 +21,14 @@ _VIDEO_LIST: list = []
 _COURSE_NAME: str = ""
 _PROFESSOR: str = ""
 _SELECTED_VIDEOS: list = []
-_TRACKS: dict = {}  # {want_main, want_vga, want_bluetooth, want_main_audio, want_vga_audio}
+_TRACKS: dict = {}  # parse_tracks 生成的 want_* 字典（含 want_student / want_transcript）
 _PROVIDER = None
-
-TRACK_NAMES = ("main", "vga", "student", "bluetooth", "main_audio", "vga_audio")
-
-
-def parse_tracks(value):
-    chosen = {part.strip() for part in value.split(",") if part.strip()}
-    unknown = chosen - set(TRACK_NAMES)
-    if not chosen or unknown:
-        raise ValueError(f"请选择轨道：{', '.join(TRACK_NAMES)}")
-    return {f"want_{name}": name in chosen for name in TRACK_NAMES}
 
 
 def cli_args(argv=None):
     parser = argparse.ArgumentParser(description="BIT 延河课堂下载器")
     parser.add_argument("course", nargs="?", help="课程 ID 或完整课程 URL")
-    parser.add_argument("--platform", choices=("yanhe", "aita"), default=None)
+    parser.add_argument("--platform", choices=(YANHE, AITA), default=None)
     parser.add_argument("--tracks", help="逗号分隔：" + ",".join(TRACK_NAMES))
     return parser.parse_args(argv)
 
@@ -63,32 +61,61 @@ def main_tui(args=None):
         raise SystemExit(1)
 
 
+def _pick_from_my_courses(provider) -> str:
+    """空课程引用时的降级路径：列出我的课程，按编号选一门。"""
+    print("获取我的课程…")
+    courses = []
+    for page in range(1, 8):
+        rows = provider.get_my_courses(page=page, page_size=16)
+        if not rows:
+            break
+        courses.extend(rows)
+        if len(rows) < 16:
+            break
+    if not courses:
+        raise ValueError("我的课程为空")
+    for index, course in enumerate(courses):
+        term = f"{course.get('school_year', '')} 第{course.get('semester')}学期"
+        print(f"[{index}] {course.get('name_zh', '?')} "
+              f"{'/'.join(course.get('professors') or [])} {term}")
+    pick = input(f"选 择 课 程 编 号 (0-{len(courses) - 1}): ").strip()
+    index = int(pick) if pick.isdigit() else -1
+    if not 0 <= index < len(courses):
+        raise ValueError("课程编号无效")
+    return str(courses[index]["id"])
+
+
 def main_plain(args=None):
     """stdin 文本交互 (无 tty 时降级用) — 简化为全选模式。"""
     global _VIDEO_LIST, _COURSE_NAME, _PROFESSOR
     global _SELECTED_VIDEOS, _TRACKS, _PROVIDER
 
     args = args or cli_args()
-    platform = args.platform or "yanhe"
-    courseID, sub_id = parse_course_reference(
-        args.course or input("输 入 课 程 ID 或 URL: "), platform)
+    platform = args.platform or YANHE
+    reference = (args.course or input("输 入 课 程 ID 或 URL (直接回车 = 列出我的课程): ")).strip()
     _PROVIDER = provider_for(platform)
 
-    if platform == "aita":
-        if not _PROVIDER.ensure_auth():
+    if reference:
+        courseID, sub_id = parse_course_reference(reference, platform)
+    else:
+        courseID, sub_id = "", None
+
+    if platform == AITA:
+        if not _PROVIDER.ensure_auth(courseID=courseID or None):
             raise RuntimeError("AITA 认证失败；可运行 auth_aita.py 登录或导入 cookie")
     else:
-        if not utils.ensure_auth(courseID=courseID):
+        if not utils.ensure_auth(courseID=courseID or None):
             auth = input("。".join(utils.auth_prompt()))
             utils.write_auth(auth)
-            if not utils.test_auth(courseID=courseID):
+            if not utils.test_auth(courseID=courseID or "0"):
                 raise RuntimeError("身份验证失败")
 
+    if not courseID:
+        courseID = _pick_from_my_courses(_PROVIDER)
     _VIDEO_LIST, _COURSE_NAME, _PROFESSOR = _PROVIDER.get_course_info(courseID=courseID)
-    if sub_id:
-        _VIDEO_LIST = [lesson for lesson in _VIDEO_LIST if str(lesson.get("id")) == sub_id]
-        if not _VIDEO_LIST:
-            raise ValueError(f"课程中没有课次 {sub_id}")
+    _VIDEO_LIST = filter_lessons(_VIDEO_LIST, sub_id)
+    if sub_id and not _VIDEO_LIST:
+        raise ValueError(f"课程中没有课次 {sub_id}")
     print(f"课 程 名: {_COURSE_NAME} ({len(_VIDEO_LIST)} 节)")
     for i, c in enumerate(_VIDEO_LIST):
         print(f"[{i}]: ", c["title"])
@@ -102,7 +129,7 @@ def main_plain(args=None):
     else:
         _SELECTED_VIDEOS = list(range(len(_VIDEO_LIST)))
     _TRACKS = parse_tracks(args.tracks) if args.tracks else (
-        parse_tracks("main") if platform == "aita" else
+        parse_tracks("main") if platform == AITA else
         parse_tracks("main,vga,bluetooth,main_audio,vga_audio"))
     if _do_download():
         raise SystemExit(1)
@@ -148,9 +175,11 @@ def _download_one(c, name, tracks=None, client=None):
     """
     name = utils.sanitize_filename(name)
     tracks = tracks or _TRACKS
-    if c.get("provider") == "aita":
+    if c.get("provider") == AITA:
         from aita_download import download_lesson
-        return download_lesson(c, name, tracks, client=client or provider_for("aita"))
+        return download_lesson(c, name, tracks, client=client or provider_for(AITA))
+    if tracks.get("want_transcript"):
+        print("旧延河没有平台转录；字幕可在下载后用 gen_caption.py 本地生成")
     want_main = tracks["want_main"]
     want_vga = tracks["want_vga"]
     want_bluetooth = tracks["want_bluetooth"]

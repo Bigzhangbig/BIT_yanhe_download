@@ -12,7 +12,8 @@ from http.cookiejar import LWPCookieJar, MozillaCookieJar
 
 import requests
 
-from aita_client import AitaAuthError, AitaClient, AitaError, CAS_SERVICE
+from aita_client import (AitaAuthError, AitaClient, AitaError, CAS_SERVICE,
+                         PLAY_REFERER, PLAY_UA, sign_media_url)
 import auth_aita
 
 
@@ -294,6 +295,82 @@ class AitaClientTests(unittest.TestCase):
                 client, _ = self.client(response)
                 with self.assertRaises(AitaAuthError):
                     client.get_course_info(1)
+
+    def test_transcript_segments_parse_from_research_shape(self):
+        envelope = {"code": 0, "msg": "获取同传结果成功", "total": 1, "list": [
+            {"all_content": [
+                {"BeginSec": 1.5, "EndSec": 3.2, "Text": "同学们上课", "TransText": ""},
+                {"BeginSec": 3, "EndSec": 4, "Text": "今天讲第一章", "TransText": ""}]}]}
+        client, session = self.client((200, envelope))
+        segments = client.get_lesson_transcript("1507546")
+        self.assertEqual(segments, [
+            {"begin": 1.5, "end": 3.2, "text": "同学们上课"},
+            {"begin": 3.0, "end": 4.0, "text": "今天讲第一章"}])
+        url, kwargs = session.calls[0]
+        self.assertTrue(url.endswith("/courseapi/v3/web-socket/search-trans-result"))
+        self.assertEqual(kwargs["params"], {"sub_id": "1507546", "format": "json"})
+
+    def test_transcript_unpublished_is_empty_not_error(self):
+        client, _ = self.client((200, {"code": 10002, "msg": "无数据"}))
+        self.assertEqual(client.get_lesson_transcript(1), [])
+        client, _ = self.client((200, {"code": 0, "msg": "ok", "list": []}))
+        self.assertEqual(client.get_lesson_transcript(1), [])
+
+    def test_transcript_unexpected_code_raises_protocol_error(self):
+        client, _ = self.client((200, {"code": 7, "msg": "bad"}))
+        with self.assertRaisesRegex(AitaError, "转录"):
+            client.get_lesson_transcript(1)
+
+    def test_media_two_segments_sharing_one_url_are_both_kept(self):
+        media = {"code": 0, "data": {
+            "video_list": [],
+            "segment_video_list": [
+                {"start_time": 10, "duration": 5, "teacher_list": [{"url": "/play/same.mp4"}]},
+                {"start_time": 0, "duration": 10, "teacher_list": [{"url": "/play/same.mp4"}]}]}}
+        client, _ = self.client((200, media))
+        main = client.get_lesson_media(1, 2)["main"]
+        self.assertEqual([x["start_time"] for x in main], [0, 10])
+
+    def test_media_missing_start_time_sorts_last_in_server_order(self):
+        media = {"code": 0, "data": {
+            "audio_list": [{"url": "/play/none.aac"},
+                           {"url": "/play/late.aac", "start_time": 20},
+                           {"url": "/play/early.aac", "start_time": 5}]}}
+        client, _ = self.client((200, media))
+        audio = client.get_lesson_media(1, 2)["audio"]
+        self.assertEqual([x["url"].rsplit("/", 1)[-1] for x in audio],
+                         ["early.aac", "late.aac", "none.aac"])
+
+    def test_single_segment_with_own_mp4_wins_over_whole_course_mp4(self):
+        media = {"code": 0, "data": {
+            "video_list": [{"type": 3, "preview_url": "/play/whole.mp4"}],
+            "segment_video_list": [{"start_time": 0, "duration": 100,
+                                    "teacher_list": [{"url": "/play/segment.mp4"}]}]}}
+        client, _ = self.client((200, media))
+        self.assertEqual(client.get_lesson_media(1, 2)["main"][0]["url"],
+                         "https://aita.yanhekt.cn/play/segment.mp4")
+
+    def test_sign_media_url_matches_player_algorithm(self):
+        # Digest precomputed from the cmcPlayer formula: md5(path+uid+tenant+reversed(phone)+ts).
+        signed = sign_media_url("https://aita.yanhekt.cn/play/a.m3u8", "7", "21",
+                                "13800001234", "1700000000")
+        self.assertEqual(signed,
+                         "https://aita.yanhekt.cn/play/a.m3u8?t=7-1700000000-bfed893b2c2cab28a264c24566885c5b")
+
+    def test_signed_media_caches_identity_and_sends_browser_headers(self):
+        envelope = (200, {"code": 200, "params": {"id": 258254, "tenant_id": 21,
+                                                  "phone": "13800001234"}})
+        client, session = self.client(envelope, envelope)
+        signed, headers = client.signed_media("https://aita.yanhekt.cn/play/a.m3u8")
+        self.assertRegex(signed, r"\?t=258254-\d+-[0-9a-f]{32}$")
+        self.assertEqual(headers, {"User-Agent": PLAY_UA, "Referer": PLAY_REFERER})
+        client.signed_media("https://aita.yanhekt.cn/play/b.m3u8")
+        self.assertEqual(len(session.calls), 1)  # identity cached after first call
+
+    def test_signed_media_without_identity_fails_explicitly(self):
+        client, _ = self.client((200, {"code": 200, "params": {}}))
+        with self.assertRaisesRegex(AitaAuthError, "身份"):
+            client.signed_media("https://aita.yanhekt.cn/play/a.m3u8")
 
     def test_api_requests_stay_on_aita_origin(self):
         client, session = self.client(vlab([]))

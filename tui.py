@@ -4,14 +4,14 @@
 - `app = CourseApp(); app.run()` 跑完整流程
 - 跑完后从 `app.result` 读 `(videoList, courseName, professor, selected_videos, tracks_dict)`
   失败时 `app.result is None`。
-- `tracks_dict` keys: want_main, want_vga, want_bluetooth, want_main_audio, want_vga_audio
+- `tracks_dict` 是 platforms.parse_tracks 的 want_* 全集字典。
 """
 import os
 import sys
 from typing import Any
 
 import utils
-from platforms import parse_course_reference, provider_for
+from platforms import AITA, TRACK_NAMES, YANHE, filter_lessons, parse_course_reference, provider_for
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -42,7 +42,7 @@ _AITA_MAX_COURSE_PAGES = 100
 def _courses_for_picker(platform, fetch, **filters):
     """Collect AITA pages before displaying the existing course picker."""
     page_size = 16
-    if platform != "aita":
+    if platform != AITA:
         return fetch(page=1, page_size=page_size, **filters)
     courses = []
     seen = set()
@@ -146,8 +146,8 @@ class ChoosePlatformScreen(ModalScreen[str]):
     def compose(self) -> ComposeResult:
         yield Static("选择延河平台", id="title")
         with Vertical(id="stage"):
-            yield OptionList(Option("旧延河", id="yanhe"),
-                             Option("AITA 新延河", id="aita"), id="platforms")
+            yield OptionList(Option("旧延河", id=YANHE),
+                             Option("AITA 新延河", id=AITA), id="platforms")
         yield Static("Enter 选择", id="status")
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
@@ -182,7 +182,7 @@ class ChooseCourseScreen(ModalScreen[str]):
         with Vertical(id="stage"):
             ol = OptionList(id="course-actions")
             ol.add_option(Option("输入课程号", id="by-id"))
-            ol.add_option(Option("搜索我的课程" if self.app.platform == "aita" else "搜索课程", id="by-search"))
+            ol.add_option(Option("搜索我的课程" if self.app.platform == AITA else "搜索课程", id="by-search"))
             ol.add_option(Option("我的课程", id="by-mine"))
             yield ol
         yield Static("Textual TUI · BIT 延河课堂", id="status")
@@ -213,7 +213,7 @@ class ChooseCourseScreen(ModalScreen[str]):
                 if not provider.ensure_auth():
                     raise RuntimeError("请先登录")
             except Exception as e:
-                self.app.push_screen(MessageScreen(f"AITA 认证失败: {e}" if self.app.platform == "aita" else f"认证失败: {e}"))
+                self.app.push_screen(MessageScreen(f"AITA 认证失败: {e}" if self.app.platform == AITA else f"认证失败: {e}"))
                 return
             self._fetch_and_pick("我的课程", lambda: _courses_for_picker(
                 self.app.platform, provider.get_my_courses))
@@ -279,7 +279,7 @@ class SearchCourseScreen(ModalScreen[str]):
     ]
 
     def compose(self) -> ComposeResult:
-        yield Static("搜索我的课程" if self.app.platform == "aita" else "搜索课程", id="title")
+        yield Static("搜索我的课程" if self.app.platform == AITA else "搜索课程", id="title")
         yield Static("关键词 (可空) + 学期 (可空=不过滤)", id="subtitle")
         with Vertical(id="stage"):
             yield Label("搜索关键词 (中文点下方按钮, 英文可直接输 / ⌘V 粘贴):")
@@ -536,29 +536,35 @@ class ChooseTracksScreen(ModalScreen[dict | None]):
         self._courseName = courseName
 
     def compose(self) -> ComposeResult:
-        platform = getattr(self.app, "platform", "yanhe")
+        platform = getattr(self.app, "platform", YANHE)
         yield Static(f"课程：{self._courseName}", id="title")
         yield Static("选择视频轨 (可空) + 音频轨 (可空, 但两者至少 1 个)", id="subtitle")
         with Vertical(id="stage"):
             yield Label("视频轨 (可空)：")
             yield ConfirmSelectionList(
-                Selection("教师机位 (main)" if platform == "aita" else "摄像头视频 (main)", "main", True),
-                Selection("屏幕视频 (vga)", "vga", platform != "aita"),
-                *([Selection("学生机位 (student)", "student", False)] if platform == "aita" else []),
+                Selection("教师机位 (main)" if platform == AITA else "摄像头视频 (main)", "main", True),
+                Selection("屏幕视频 (vga)", "vga", platform != AITA),
+                *([Selection("学生机位 (student)", "student", False)] if platform == AITA else []),
                 id="video-tracks",
             )
             yield Label("音频轨 (可空)：")
             yield ConfirmSelectionList(
-                Selection("独立音轨（若可用）" if platform == "aita" else "蓝牙话筒音频", "bluetooth", platform != "aita"),
-                Selection("教师机位内嵌音频" if platform == "aita" else "摄像头内嵌音频", "main_audio", platform != "aita"),
-                Selection("屏幕内嵌音频", "vga_audio", platform != "aita"),
+                Selection("独立音轨（若可用）" if platform == AITA else "蓝牙话筒音频", "bluetooth", platform != AITA),
+                Selection("教师机位内嵌音频" if platform == AITA else "摄像头内嵌音频", "main_audio", platform != AITA),
+                Selection("屏幕内嵌音频", "vga_audio", platform != AITA),
                 id="audio-tracks",
             )
             yield Static(
-                "AITA 独立音轨仅在该课次实际提供时可下；内嵌音频来自所选视频" if platform == "aita" else
+                "AITA 独立音轨仅在该课次实际提供时可下；内嵌音频来自所选视频" if platform == AITA else
                 "蓝牙=教师随身麦音质稳；摄像头=摄像机自带mic；屏幕=电脑/大屏mic",
                 id="audio-help",
             )
+            if platform == AITA:
+                yield Label("文本轨 (可空)：")
+                yield ConfirmSelectionList(
+                    Selection("平台课堂转录 srt/txt/json", "transcript", False),
+                    id="text-tracks",
+                )
             yield Static("", id="msg")
             with Horizontal(id="button-row"):
                 yield Button("开始下载", id="ok", variant="primary")
@@ -589,26 +595,34 @@ class ChooseTracksScreen(ModalScreen[dict | None]):
             msg = self.query_one("#msg", Static)
         except Exception:
             return
-        msg.update(f"视频 {len(v.selected)} 项 + 音频 {len(a.selected)} 项")
+        text = f"视频 {len(v.selected)} 项 + 音频 {len(a.selected)} 项"
+        try:
+            t = self.query_one("#text-tracks", SelectionList)
+            if t.selected:
+                text += " + 转录"
+        except Exception:
+            pass
+        msg.update(text)
+
+    def _tracks_from(self, vsel: set, asel: set, tsel: set) -> dict:
+        """选中集合 → platforms.TRACK_NAMES 全集 want_* 字典（单源）。"""
+        chosen = vsel | asel | tsel
+        return {f"want_{name}": name in chosen for name in TRACK_NAMES}
 
     def _confirm(self) -> None:
         v: SelectionList = self.query_one("#video-tracks", SelectionList)
         a: SelectionList = self.query_one("#audio-tracks", SelectionList)
         vsel = set(v.selected)
         asel = set(a.selected)
-        if not vsel and not asel:
-            self.query_one("#msg", Static).update("请至少选择一个轨道（视频或音频）")
+        tsel = set()
+        try:
+            tsel = set(self.query_one("#text-tracks", SelectionList).selected)
+        except Exception:
+            pass
+        if not vsel and not asel and not tsel:
+            self.query_one("#msg", Static).update("请至少选择一个轨道（视频/音频/转录）")
             return
-        result = {
-            "want_main": "main" in vsel,
-            "want_vga": "vga" in vsel,
-            "want_bluetooth": "bluetooth" in asel,
-            "want_main_audio": "main_audio" in asel,
-            "want_vga_audio": "vga_audio" in asel,
-        }
-        if getattr(self.app, "platform", "yanhe") == "aita":
-            result["want_student"] = "student" in vsel
-        self.dismiss(result)
+        self.dismiss(self._tracks_from(vsel, asel, tsel))
 
     def action_submit(self) -> None:
         self._confirm()
@@ -683,7 +697,7 @@ class CourseApp(App):
     CSS_PATH = _CSS_PATH
     TITLE = "BIT 延河课堂下载器"
 
-    def __init__(self, platform="yanhe", course_reference=None, provider=None) -> None:
+    def __init__(self, platform=YANHE, course_reference=None, provider=None) -> None:
         super().__init__()
         self.result: tuple | None = None
         self.platform = platform
@@ -710,7 +724,7 @@ class CourseApp(App):
         self._start_course_flow()
 
     def _start_course_flow(self):
-        if self.platform == "yanhe":
+        if self.platform == YANHE:
             utils.read_auth()
         if self.course_reference:
             self._on_course_id(self.course_reference)
@@ -726,9 +740,9 @@ class CourseApp(App):
         except ValueError as e:
             self.push_screen(MessageScreen(str(e), back=False))
             return
-        if self.platform == "aita":
+        if self.platform == AITA:
             try:
-                if not self.provider.ensure_auth():
+                if not self.provider.ensure_auth(courseID=courseID):
                     raise RuntimeError("请先运行 auth_aita.py 登录或导入 cookie")
             except Exception as e:
                 self.push_screen(MessageScreen(f"AITA 认证失败: {e}", back=False))
@@ -757,14 +771,14 @@ class CourseApp(App):
             self.push_screen(MessageScreen(f"获取课程信息失败: {e}", back=False))
             return
         if self.sub_id:
-            videoList = [v for v in videoList if str(v.get("id")) == self.sub_id]
+            videoList = filter_lessons(videoList, self.sub_id)
         if not videoList:
             self.push_screen(MessageScreen("该课程没有视频", back=False))
             return
         # 课程级 classrooms 用于按 location 编号反查教室名 (silently best-effort)
         classrooms: list = []
         try:
-            if self.platform == "aita":
+            if self.platform == AITA:
                 raise RuntimeError("AITA 不使用旧站教室接口")
             import requests
             r = requests.get(

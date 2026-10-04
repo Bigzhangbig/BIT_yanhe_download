@@ -41,7 +41,7 @@ def _run_cancellable_aita_hls_worker(ready):
 
 class EntrypointTests(unittest.TestCase):
     class FakeProvider:
-        def ensure_auth(self):
+        def ensure_auth(self, courseID=None):
             return True
 
         def get_course_info(self, courseID):
@@ -118,6 +118,33 @@ class EntrypointTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as exit_result:
                 main.main_plain(args)
         self.assertEqual(exit_result.exception.code, 1)
+
+    def test_cli_empty_reference_picks_course_from_my_courses(self):
+        import main
+
+        provider = self.FakeProvider()
+        inputs = iter(["", "0", "0"])
+        downloaded = []
+        with patch.object(main, "provider_for", return_value=provider), \
+             patch.object(main, "_download_one",
+                          side_effect=lambda *_a, **_k: downloaded.append(_a)), \
+             patch("builtins.input", lambda _prompt="": next(inputs)), \
+             contextlib.redirect_stdout(io.StringIO()) as stdout:
+            main.main_plain(argparse.Namespace(platform="aita", course=None, tracks=None))
+        self.assertEqual(len(downloaded), 1)
+        self.assertEqual(downloaded[0][0]["course_id"], "123")
+        self.assertEqual(main._TRACKS["want_main"], True)
+        self.assertFalse(main._TRACKS["want_transcript"])
+
+    def test_tracks_vocabulary_includes_transcript_for_aita_only_paths(self):
+        from platforms import TRACK_NAMES, parse_tracks
+
+        self.assertIn("transcript", TRACK_NAMES)
+        tracks = parse_tracks("transcript")
+        self.assertTrue(tracks["want_transcript"])
+        self.assertFalse(any(tracks[f"want_{name}"] for name in TRACK_NAMES if name != "transcript"))
+        with self.assertRaises(ValueError):
+            parse_tracks("nope")
 
     def test_flask_aita_course_and_queued_lesson_metadata(self):
         import webui_interface as web
