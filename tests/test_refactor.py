@@ -450,10 +450,12 @@ class ChooseTracksScreenTest(unittest.IsolatedAsyncioTestCase):
         return captured.get("value"), captured.get("msg") or ""
 
     def test_default_submit_all_tracks(self):
-        """默认全选 → dismiss tracks_dict 含全部 5 个 True"""
+        """默认全选 → dismiss tracks_dict：旧站 5 轨 True，AITA 专属键 False（platforms.TRACK_NAMES 全集）"""
         v, _ = asyncio.run(self._run_screen())
         self.assertIsInstance(v, dict)
-        self.assertTrue(all(v.values()))
+        self.assertTrue(all(v[f"want_{name}"] for name in ("main", "vga", "bluetooth", "main_audio", "vga_audio")))
+        self.assertFalse(v["want_student"])
+        self.assertFalse(v["want_transcript"])
 
     def test_unselect_videos_only_audio(self):
         """取消所有视频 → 仅音频, 仍可提交"""

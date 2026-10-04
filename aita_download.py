@@ -7,10 +7,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -60,20 +61,31 @@ def _safe_name(value: object) -> str:
     return text[:80] or "unnamed"
 
 
+def _clean_env() -> dict:
+    """Drop proxy variables so ffmpeg/requests reach the signed media hosts directly."""
+    return {key: value for key, value in os.environ.items()
+            if key.lower() not in ("http_proxy", "https_proxy", "all_proxy", "ftp_proxy")}
+
+
+def _ffmpeg_header_args(extra_headers: dict | None) -> list[str]:
+    """Translate HTTP headers into ffmpeg -headers input options."""
+    if not extra_headers:
+        return []
+    text = "".join(f"{name}: {value}\r\n" for name, value in extra_headers.items())
+    return ["-headers", text]
+
+
 def _run_ffmpeg(args: list[str], *, label: str, timeout: int = 3600) -> None:
     try:
-        clean_env = {key: value for key, value in os.environ.items()
-                     if key.lower() not in ("http_proxy", "https_proxy", "all_proxy", "ftp_proxy")}
         subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *args],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=timeout, env=clean_env)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=timeout,
+                       env=_clean_env())
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
         # ffmpeg diagnostic text may contain signed media URLs or cookies.
         raise AitaDownloadError(f"{label}失败或播放地址暂不可用；请稍后重试") from None
 
 
 def _run_hls(args: list[str], *, duration, progress_callback) -> None:
-    clean_env = {key: value for key, value in os.environ.items()
-                 if key.lower() not in ("http_proxy", "https_proxy", "all_proxy", "ftp_proxy")}
     # ffmpeg may skip a failed VOD segment and still exit 0. On some builds a
     # segment 404 is logged only at warning level. Keep diagnostics private:
     # they can contain signed media URLs.
@@ -81,12 +93,12 @@ def _run_hls(args: list[str], *, duration, progress_callback) -> None:
         try:
             process = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
                                         "-progress", "pipe:1", *args], stdout=subprocess.PIPE,
-                                       stderr=errors, env=clean_env, text=True)
+                                       stderr=errors, env=_clean_env(), text=True)
         except OSError:
             raise AitaDownloadError("HLS 下载无法启动 ffmpeg") from None
-        expired = threading.Event()
+        watchdog_fired = threading.Event()
         def stop():
-            expired.set()
+            watchdog_fired.set()
             process.kill()
         watchdog = threading.Timer(7200, stop)
         watchdog.daemon = True
@@ -100,11 +112,16 @@ def _run_hls(args: list[str], *, duration, progress_callback) -> None:
                         progress_callback(fraction, 1, 0)
                     except (ValueError, OverflowError):
                         pass
-            code = process.wait(timeout=10)
+            try:
+                code = process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                # stdout closed but ffmpeg will not exit; treat it as a failed run.
+                raise AitaDownloadError("HLS 下载未在期限内结束；请稍后重试") from None
             errors.seek(0)
             media_error = any(b"http error" in line.lower() or b"failed to open" in line.lower()
+                              or b"server returned" in line.lower()
                               for line in errors)
-            if expired.is_set() or code != 0 or media_error:
+            if watchdog_fired.is_set() or code != 0 or media_error:
                 raise AitaDownloadError("HLS 片段下载失败或播放地址暂不可用；请稍后重试")
         except BaseException:
             if process.poll() is None:
@@ -114,6 +131,27 @@ def _run_hls(args: list[str], *, duration, progress_callback) -> None:
         finally:
             watchdog.cancel()
             process.stdout.close()
+
+
+def _check_hls_duration(path: Path, probed: dict, duration) -> None:
+    """A stream-copied HLS with dropped segments can exit 0 with short output.
+
+    Cross-check the probed duration against the lesson metadata when available;
+    10% slack absorbs container/first-frame rounding.
+    """
+    try:
+        expected = float(duration) if duration else 0.0
+    except (TypeError, ValueError):
+        return
+    if expected <= 0:
+        return
+    try:
+        actual = float(probed.get("format", {}).get("duration", 0))
+    except (TypeError, ValueError):
+        raise AitaDownloadError(f"{path.name} 时长校验失败") from None
+    if 0 < actual < expected * 0.9:
+        raise AitaDownloadError(
+            f"{path.name} 时长 {actual:.1f}s 明显短于课次元数据 {expected:.1f}s，疑似 HLS 分片缺失")
 
 
 def _probe(path: Path, kind: str) -> dict:
@@ -130,13 +168,17 @@ def _probe(path: Path, kind: str) -> dict:
         raise AitaDownloadError(f"{path.name} 媒体校验失败或缺少{kind}轨道") from None
 
 
-def download_file(url, destination, progress_callback=None) -> str:
-    """Download one HTTP media object, resuming a matching partial and atomically publishing it."""
+def download_file(url, destination, progress_callback=None, extra_headers=None, identity=None) -> str:
+    """Download one HTTP media object, resuming a matching partial and atomically publishing it.
+
+    identity pins the resume/source record to a stable URL (the unsigned media
+    URL) even when url carries a per-request play signature.
+    """
     destination = Path(destination)
     if urlsplit(url).scheme not in ("http", "https"):
         raise AitaDownloadError("媒体 URL 必须是 HTTP(S) 地址")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    source = _source_id(url)
+    source = _source_id(identity or url)
     if destination.exists():
         record = _verified_record(destination)
         if record.get("url_sha256") != source:
@@ -156,7 +198,9 @@ def download_file(url, destination, progress_callback=None) -> str:
         failures = 0
         for _round in range(1024):
             offset = part.stat().st_size if part.exists() else 0
-            headers = {"Range": f"bytes={offset}-"} if offset else {}
+            headers = dict(extra_headers or {})
+            if offset:
+                headers["Range"] = f"bytes={offset}-"
             try:
                 with session.get(url, headers=headers, stream=True, timeout=(10, 30)) as response:
                     response.raise_for_status()
@@ -213,13 +257,14 @@ def download_file(url, destination, progress_callback=None) -> str:
     raise AitaDownloadError("媒体服务器分段过多，下载未完成；续传文件已保留")
 
 
-def _is_hls(url: str) -> bool:
+def _is_hls(url: str, extra_headers=None) -> bool:
     if urlsplit(url).scheme not in ("http", "https"):
         raise AitaDownloadError("媒体 URL 必须是 HTTP(S) 地址")
     try:
         with requests.Session() as session:
             session.trust_env = False
-            with session.get(url, headers={"Range": "bytes=0-511"}, stream=True, timeout=(10, 30)) as response:
+            with session.get(url, headers={"Range": "bytes=0-511", **(extra_headers or {})},
+                             stream=True, timeout=(10, 30)) as response:
                 if response.status_code not in (200, 206):
                     raise AitaDownloadError(f"媒体播放地址暂不可用（HTTP {response.status_code}）")
                 prefix = bytearray()
@@ -235,7 +280,60 @@ def _is_hls(url: str) -> bool:
         raise AitaDownloadError("媒体地址探测失败；请稍后重试") from None
 
 
-def _media_segment(url: str, destination: Path, kind: str, progress_callback=None, duration=None) -> Path:
+def _signed_hls_playlist(url: str, headers: dict) -> list[str]:
+    """Fetch a VOD playlist and return absolute, still-unsigned segment URLs."""
+    with requests.Session() as session:
+        session.trust_env = False
+        try:
+            response = session.get(url, headers=headers, timeout=(10, 30))
+        except requests.RequestException:
+            raise AitaDownloadError("播放清单获取失败；请稍后重试") from None
+    if response.status_code != 200:
+        raise AitaDownloadError(f"播放清单获取失败（HTTP {response.status_code}）")
+    text = response.text
+    if "#EXT-X-KEY" in text:
+        raise AitaDownloadError("该 HLS 是加密流，暂不支持下载")
+    segments = [line.strip() for line in text.splitlines()
+                if line.strip() and not line.startswith("#")]
+    if not segments:
+        raise AitaDownloadError("播放清单没有可用分片")
+    return [urljoin(url, segment) for segment in segments]
+
+
+def _download_signed_hls(url: str, headers: dict, sign, destination: Path, kind: str,
+                         progress_callback=None) -> list[Path]:
+    """Download a signed VOD playlist segment by segment.
+
+    Segment URLs inside a playlist are relative, so the play signature must be
+    minted per segment request — the same way the web player's XHR interceptor
+    does — and ffmpeg cannot do that. Each segment is a verified download_file
+    part; concat happens later through _join.
+    """
+    segment_urls = _signed_hls_playlist(url, headers)
+    segment_dir = destination.parent / (destination.name + ".hls")
+    segment_dir.mkdir(parents=True, exist_ok=True)
+    total = len(segment_urls)
+    parts = []
+    for index, segment in enumerate(segment_urls):
+        signed_segment, segment_headers = sign(segment)
+        target = segment_dir / f"seg-{index + 1:04d}.ts"
+        done = index
+
+        def segment_progress(current, length, _state, _done=done):
+            if progress_callback and length:
+                progress_callback((_done + current / length) / total, total, 0)
+
+        parts.append(Path(download_file(signed_segment, target, segment_progress,
+                                        extra_headers=segment_headers, identity=segment)))
+    return parts
+
+
+def _media_segment(url: str, destination: Path, kind: str, progress_callback=None,
+                   duration=None, sign=None) -> Path:
+    if sign:
+        signed_url, extra_headers = sign(url)
+    else:
+        signed_url, extra_headers = url, None
     if destination.exists():
         if kind == "audio" and not Path(str(destination) + ".source.json").exists():
             source = Path(str(destination) + ".source")
@@ -243,31 +341,43 @@ def _media_segment(url: str, destination: Path, kind: str, progress_callback=Non
             # final record. Only identical, verified bytes can be adopted.
             if not source.is_file():
                 raise AitaDownloadError(f"{destination.name} 已存在但缺少可验证的来源文件")
-            download_file(url, source)
+            download_file(signed_url, source, extra_headers=extra_headers, identity=url)
             _probe(destination, "audio")
             if source.stat().st_size != destination.stat().st_size or _file_digest(source) != _file_digest(destination):
                 raise AitaDownloadError(f"{destination.name} 与已验证来源内容不同，无法补记校验记录")
             _write_record(destination, url_sha256=_source_id(url), inputs=[_file_digest(source)])
-        download_file(url, destination)
+        download_file(signed_url, destination, extra_headers=extra_headers, identity=url)
         _probe(destination, kind)
         return destination
-    if _is_hls(url):
+    if _is_hls(signed_url, extra_headers):
         destination.parent.mkdir(parents=True, exist_ok=True)
-        temp = Path(str(destination) + (".part.mp4" if kind == "video" else ".part.aac"))
-        maps = ["-map", "0:v:0", "-map", "0:a:0?"] if kind == "video" else ["-map", "0:a:0", "-f", "adts"]
-        _run_hls(["-rw_timeout", "10000000", "-f", "hls", "-i", url, *maps,
-                  "-c", "copy", str(temp)], duration=duration, progress_callback=progress_callback)
-        _probe(temp, kind)
-        os.replace(temp, destination)
+        if sign:
+            parts = _download_signed_hls(signed_url, extra_headers, sign, destination, kind, progress_callback)
+            joined = _join(parts, destination, kind)
+            if not destination.exists():
+                os.replace(joined, destination)
+                _write_record(destination, url_sha256=_source_id(url),
+                              inputs=[_verified_record(part)["sha256"] for part in parts], kind=kind)
+            _check_hls_duration(destination, _probe(destination, kind), duration)
+            shutil.rmtree(destination.parent / (destination.name + ".hls"), ignore_errors=True)
+        else:
+            temp = Path(str(destination) + (".part.mp4" if kind == "video" else ".part.aac"))
+            maps = ["-map", "0:v:0", "-map", "0:a:0?"] if kind == "video" else ["-map", "0:a:0", "-f", "adts"]
+            _run_hls(["-rw_timeout", "10000000", "-f", "hls", "-i", url, *maps,
+                      "-c", "copy", str(temp)], duration=duration, progress_callback=progress_callback)
+            _check_hls_duration(temp, _probe(temp, kind), duration)
+            os.replace(temp, destination)
         _write_record(destination, url_sha256=_source_id(url))
     else:
         if kind == "audio":
             source = Path(str(destination) + ".source")
-            download_file(url, source, progress_callback=progress_callback)
+            download_file(signed_url, source, progress_callback=progress_callback,
+                          extra_headers=extra_headers, identity=url)
             _probe(source, kind)
             _extract_audio(source, destination, url_sha256=_source_id(url))
         else:
-            download_file(url, destination, progress_callback=progress_callback)
+            download_file(signed_url, destination, progress_callback=progress_callback,
+                          extra_headers=extra_headers, identity=url)
             _probe(destination, kind)
     return destination
 
@@ -318,8 +428,61 @@ def _extract_audio(source: Path, destination: Path, *, url_sha256=None) -> Path:
     return destination
 
 
+def _clock(seconds) -> str:
+    """Seconds → SRT clock HH:MM:SS,mmm."""
+    total_ms = max(0, int(round(float(seconds) * 1000)))
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+def transcript_srt(segments: list[dict]) -> str:
+    """Render transcript segments as standard SRT; empty-text and untimed rows are skipped."""
+    blocks = []
+    index = 0
+    for segment in segments:
+        text = str(segment.get("text") or "").strip()
+        begin = segment.get("begin")
+        if not text or begin is None:
+            continue
+        index += 1
+        end = segment.get("end")
+        end = begin if end is None else max(begin, end)
+        blocks.append(f"{index}\n{_clock(begin)} --> {_clock(end)}\n{text}")
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
+
+
+def transcript_txt(segments: list[dict]) -> str:
+    lines = [str(segment.get("text") or "").strip() for segment in segments]
+    kept = [line for line in lines if line]
+    return "\n".join(kept) + ("\n" if kept else "")
+
+
+def transcript_json(sub_id, segments: list[dict]) -> str:
+    payload = {"source": "search-trans-result", "sub_id": str(sub_id), "segments": segments}
+    return json.dumps(payload, ensure_ascii=False, indent=1) + "\n"
+
+
+def write_transcript(directory: Path, sub_id, segments: list[dict]) -> list[str]:
+    """Write srt/txt/json views of one transcript; returns the three file paths."""
+    directory.mkdir(parents=True, exist_ok=True)
+    files = {
+        "transcript.srt": transcript_srt(segments),
+        "transcript.txt": transcript_txt(segments),
+        "transcript.json": transcript_json(sub_id, segments),
+    }
+    for name, content in files.items():
+        (directory / name).write_text(content, encoding="utf-8")
+    return [str(directory / name) for name in files]
+
+
 def download_lesson(lesson, name, tracks, *, output_root="output", progress_callback=None, client=None) -> list[str]:
-    """Fetch current lesson media, download selected tracks, and publish verified outputs."""
+    """Fetch current lesson media, download selected tracks, and publish verified outputs.
+
+    tracks additionally supports want_transcript: the platform ASR transcript
+    (search-trans-result) is saved as transcript.srt/.txt/.json next to the media.
+    """
     if client is None:
         from aita_client import AitaClient
         client = AitaClient()
@@ -331,29 +494,47 @@ def download_lesson(lesson, name, tracks, *, output_root="output", progress_call
     bluetooth = bool(tracks.get("want_bluetooth"))
     main_audio = bool(tracks.get("want_main_audio"))
     vga_audio = bool(tracks.get("want_vga_audio"))
-    if not any(selected.values()) and not (bluetooth or main_audio or vga_audio):
-        raise AitaDownloadError("没有选中视频或音频轨道")
-    media = client.get_lesson_media(course_id, sub_id)
-    double_video = selected["main"] and selected["vga"]
-    needed = [key for key, wanted in selected.items() if wanted]
-    if bluetooth:
-        needed.append("audio")
-    if main_audio and not double_video:
-        needed.append("main")
-    if vga_audio and not double_video:
-        needed.append("vga")
+    want_transcript = bool(tracks.get("want_transcript"))
+    want_media = any(selected.values()) or bluetooth or main_audio or vga_audio
+    if not want_media and not want_transcript:
+        raise AitaDownloadError("没有选中视频、音频或转录轨道")
     labels = {"main": "摄像头", "vga": "屏幕", "student": "学生", "audio": "蓝牙音频"}
-    for key in dict.fromkeys(needed):
-        if not media.get(key):
-            raise AitaDownloadError(f"所选{labels[key]}轨道在该课次没有可下载媒体")
+    # Play-auth signing is client-provided so plain test doubles keep working.
+    sign = client.signed_media if hasattr(client, "signed_media") else None
+    media = None
+    needed = []
+    double_video = False
+    if want_media:
+        media = client.get_lesson_media(course_id, sub_id)
+        double_video = selected["main"] and selected["vga"]
+        needed = [key for key, wanted in selected.items() if wanted]
+        if bluetooth:
+            needed.append("audio")
+        if main_audio and not double_video:
+            needed.append("main")
+        if vga_audio and not double_video:
+            needed.append("vga")
+        for key in dict.fromkeys(needed):
+            if not media.get(key):
+                raise AitaDownloadError(f"所选{labels[key]}轨道在该课次没有可下载媒体")
     root = (Path(output_root) / f"{_safe_name(name)}-{_safe_name(course_id)}-{_source_id(str(course_id))[:8]}"
             / f"{_safe_name(lesson.get('title') or '课次')}-{_safe_name(sub_id)}-{_source_id(str(sub_id))[:8]}")
     root.mkdir(parents=True, exist_ok=True)
-    total = sum(len(media[key]) for key in dict.fromkeys(needed)) + 1
+    total = sum(len(media[key]) for key in dict.fromkeys(needed)) + 1 + (1 if want_transcript else 0)
     done = 0
     def progress(state=0):
         if progress_callback:
             progress_callback(done, total, state)
+    outputs = []
+    if want_transcript:
+        # Fail fast: transcripts publish on their own schedule, and a missing one
+        # should not surface only after gigabytes of media have been fetched.
+        segments = client.get_lesson_transcript(sub_id)
+        if not segments:
+            raise AitaDownloadError("该课次的平台转录尚未发布；转录与录播是两条独立管线，请稍后重试")
+        outputs.extend(write_transcript(root, sub_id, segments))
+        done += 1
+        progress()
     paths = {}
     for key in dict.fromkeys(needed):
         def order(item):
@@ -379,11 +560,10 @@ def download_lesson(lesson, name, tracks, *, output_root="output", progress_call
                 if progress_callback and length:
                     progress_callback(done + current / length, total, 0)
             parts.append(_media_segment(url, target, "audio" if key == "audio" else "video", byte_progress,
-                                        item.get("duration")))
+                                        item.get("duration"), sign=sign))
             done += 1
             progress()
         paths[key] = _join(parts, root / f"{key}-all{'.aac' if key == 'audio' else '.mp4'}", "audio" if key == "audio" else "video")
-    outputs = []
     if double_video:
         from m3u8dl import merge_to_mkv
         if main_audio and "audio" not in [s.get("codec_type") for s in _probe(paths["main"], "video").get("streams", [])]:

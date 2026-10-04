@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib
 import json
 import os
 import re
 import sys
 import tempfile
+import time
 from datetime import datetime
 from http.cookiejar import Cookie, LWPCookieJar, MozillaCookieJar
 from pathlib import Path
@@ -26,6 +28,13 @@ COURSES = "/vlabpassportapi/v1/account-profile/course"
 DETAIL = "/courseapi/v3/multi-search/get-course-detail"
 TERMS = "/courseapi/index.php/v2/course/get-term-years"
 SUB_INFO = "/courseapi/v3/portal-home-setting/get-sub-info"
+TRANSCRIPT = "/courseapi/v3/web-socket/search-trans-result"
+INFOSIMPLE = "/userapi/v1/infosimple"
+# Media requests must look like the web player: the edge rejects unknown
+# clients regardless of the play token, but needs no credentials.
+PLAY_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+           " (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36")
+PLAY_REFERER = "https://aita.yanhekt.cn/livingroom"
 JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 LEGACY = re.compile(r"^[0-9a-fA-F]{32}$")
 
@@ -47,10 +56,16 @@ def _cookie(name: str, value: str) -> Cookie:
                   "/", True, True, None, True, None, None, {}, False)
 
 
+AITA_COOKIE_DOMAINS = frozenset({"aita.yanhekt.cn", ".aita.yanhekt.cn", ".yanhekt.cn"})
+
+
+def aita_domain(value) -> bool:
+    """True for cookie domains that can cover the AITA host (shared with auth_aita)."""
+    return str(value or "").lower() in AITA_COOKIE_DOMAINS
+
+
 def _aita_cookie_domain(cookie: Cookie) -> bool:
-    """Keep only cookies whose domain can cover the AITA host."""
-    domain = (cookie.domain or "").lower()
-    return domain in {"aita.yanhekt.cn", ".aita.yanhekt.cn", ".yanhekt.cn"}
+    return aita_domain(cookie.domain)
 
 
 def _aita_cookie_for(cookie: Cookie, path: str) -> bool:
@@ -66,6 +81,14 @@ def _aita_jar(cookies) -> requests.cookies.RequestsCookieJar:
     for cookie in cookies:
         if _aita_cookie_domain(cookie):
             jar.set_cookie(copy.copy(cookie))
+    return jar
+
+
+def load_cookie_jar(path: Path):
+    """Read a Netscape or LWP cookie jar file, keeping session and expired cookies."""
+    jar_type = MozillaCookieJar if path.read_bytes().startswith(b"# Netscape HTTP Cookie File") else LWPCookieJar
+    jar = jar_type(str(path))
+    jar.load(ignore_discard=True, ignore_expires=True)
     return jar
 
 
@@ -203,17 +226,43 @@ def _entries(raw, *, duration=None, start_time=None):
             yield item
 
 
+def _start_key(item):
+    """Sort by start_time; entries without one keep server order at the end."""
+    value = _safe_number(item.get("start_time"))
+    return (1, 0.0) if value is None else (0, value)
+
+
+def sign_media_url(url: str, user_id, tenant_id, phone: str, timestamp: str) -> str:
+    """Append the player's play-auth query (cmcPlayer bundle, module 1P4N).
+
+    t = {uid}-{unix_seconds}-{md5(path + uid + tenant_id + reversed(phone) + seconds)}
+    Verified byte-for-byte against a token captured from a real playback session.
+    """
+    path = urlsplit(url).path
+    digest = hashlib.md5((path + str(user_id) + str(tenant_id)
+                          + str(phone or "")[::-1] + timestamp).encode()).hexdigest()
+    separator = "&" if "?" in url else "?"
+    return f"{url}{separator}t={user_id}-{timestamp}-{digest}"
+
+
+def media_request_headers() -> dict:
+    return {"User-Agent": PLAY_UA, "Referer": PLAY_REFERER}
+
+
 def _choose(items, *, prefer_mp4=True):
-    unique = []
-    seen = set()
+    # Dedup only fully identical entries (same url, start_time, duration): two
+    # distinct segments sharing a URL must both survive — dropping one would
+    # silently lose lesson content.
+    unique, seen = [], set()
     for item in items:
-        if item["url"] not in seen:
+        identity = (item["url"], _safe_number(item.get("start_time")),
+                    _safe_number(item.get("duration")))
+        if identity not in seen:
+            seen.add(identity)
             unique.append(item)
-            seen.add(item["url"])
     mp4 = [x for x in unique if urlsplit(x["url"]).path.lower().endswith(".mp4")]
     chosen = (mp4 or unique) if prefer_mp4 else unique
-    if chosen and all(_safe_number(x["start_time"]) is not None for x in chosen):
-        chosen.sort(key=lambda x: _safe_number(x["start_time"]))
+    chosen.sort(key=_start_key)  # list.sort is stable: ties stay in server order
     return chosen
 
 
@@ -225,16 +274,15 @@ class AitaClient:
             self.session.trust_env = False
         if not hasattr(self.session, "cookies"):
             raise TypeError("session must expose a cookie jar")
+        self._play_identity = None
         self._load_cookies()
 
     def _load_cookies(self):
         if not self.cookie_file.exists():
             return
-        jar_type = MozillaCookieJar if self.cookie_file.read_bytes().startswith(b"# Netscape HTTP Cookie File") else LWPCookieJar
-        jar = jar_type(str(self.cookie_file))
         try:
-            jar.load(ignore_discard=True, ignore_expires=True)
-        except (OSError, ValueError) as exc:
+            jar = load_cookie_jar(self.cookie_file)
+        except (OSError, ValueError):
             raise AitaAuthError("AITA cookie 文件格式不可读取") from None
         for cookie in jar:
             if _aita_cookie_domain(cookie):
@@ -423,11 +471,11 @@ class AitaClient:
             raise AitaError("AITA 课次媒体结构无效")
         content = _as_dict(info.get("content")) or _as_dict(info.get("sub_content"))
         duration = info.get("duration")
-        whole = {track: [] for track in ("main", "vga", "student", "audio")}
-        segments = {track: [] for track in whole}
+        full_lesson = {track: [] for track in ("main", "vga", "student", "audio")}
+        segment_media = {track: [] for track in full_lesson}
         playback = _as_dict(content.get("playback"))
-        whole["main"].extend(_entries(playback, duration=duration))
-        whole["main"].extend(_entries(_as_dict(content.get("save_playback")).get("contents"), duration=duration))
+        full_lesson["main"].extend(_entries(playback, duration=duration))
+        full_lesson["main"].extend(_entries(_as_dict(content.get("save_playback")).get("contents"), duration=duration))
         track_for_type = {2: "vga", 3: "main", 4: "student"}
         videos = info.get("video_list") or []
         for entry in (videos.values() if isinstance(videos, dict) else videos):
@@ -438,9 +486,9 @@ class AitaClient:
             except (TypeError, ValueError):
                 track = None
             if track:
-                whole[track].extend(_entries(entry.get("preview_url") or entry.get("url"),
-                                             duration=entry.get("duration", duration),
-                                             start_time=entry.get("start_time")))
+                full_lesson[track].extend(_entries(entry.get("preview_url") or entry.get("url"),
+                                                   duration=entry.get("duration", duration),
+                                                   start_time=entry.get("start_time")))
         fields = {"main": "teacher_list", "vga": "ppt_list", "student": "student_list"}
         segment_data = info.get("segment_video_list") or []
         segment_rows = list(segment_data.values() if isinstance(segment_data, dict) else segment_data)
@@ -450,24 +498,76 @@ class AitaClient:
             for track, field in fields.items():
                 candidates = list(_entries(segment.get(field), duration=segment.get("duration", duration),
                                            start_time=segment.get("start_time")))
-                segments[track].extend(_choose(candidates))
-        whole["audio"].extend(_entries(info.get("audio_list") or [], duration=None))
+                segment_media[track].extend(_choose(candidates))
+        full_lesson["audio"].extend(_entries(info.get("audio_list") or [], duration=None))
         output = {}
-        for track in whole:
-            complete = _choose(whole[track])
-            parts = _choose(segments[track], prefer_mp4=False)
-            # A single segment can describe the same full lesson as video_list.
-            # Prefer that MP4 to the one HLS locator, without duplicating the lesson.
+        for track in full_lesson:
+            complete = _choose(full_lesson[track])
+            parts = _choose(segment_media[track], prefer_mp4=False)
             if len(segment_rows) == 1 and complete and \
                     urlsplit(complete[0]["url"]).path.lower().endswith(".mp4"):
-                output[track] = complete
+                # A single segment can describe the same full lesson as video_list.
+                # The segment's own MP4 is authoritative about content and timing;
+                # the whole-course MP4 only substitutes when the segment offers
+                # just an HLS locator.
+                segment_mp4 = [x for x in parts if urlsplit(x["url"]).path.lower().endswith(".mp4")]
+                output[track] = segment_mp4 or complete
             else:
                 output[track] = parts or complete
         if not any(output.values()):
             raise AitaError("该 AITA 课次没有可下载媒体")
         return output
 
-    def ensure_auth(self) -> bool:
+    def get_lesson_transcript(self, sub_id) -> list[dict]:
+        """ASR transcript segments [{begin, end, text}] in seconds from lesson start.
+
+        Source: /courseapi/v3/web-socket/search-trans-result (session required).
+        Returns [] when the transcript has not been published yet (code 10002):
+        transcripts and replays are independent async pipelines, so absence is
+        a "not ready" state, not a protocol error.
+        """
+        data = self._request(TRANSCRIPT, {"sub_id": sub_id, "format": "json"})
+        code = str(data.get("code"))
+        if code == "10002":
+            return []
+        if code != "0":
+            raise AitaError(f"AITA 转录响应失败（code {code}）")
+        rows = data.get("list")
+        segments = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            for entry in row.get("all_content") or []:
+                if not isinstance(entry, dict):
+                    continue
+                segments.append({"begin": _safe_number(entry.get("BeginSec")),
+                                 "end": _safe_number(entry.get("EndSec")),
+                                 "text": _text(entry.get("Text"))})
+        return segments
+
+    def signed_media(self, url: str) -> tuple[str, dict]:
+        """Return (play-authenticated URL, required request headers) for one media URL.
+
+        The play token signs the URL path with the account identity from
+        /userapi/v1/infosimple and is minted at request time, like the web
+        player. The edge additionally requires a browser-like User-Agent and a
+        same-site Referer, but no cookies.
+        """
+        if self._play_identity is None:
+            data = self._request(INFOSIMPLE)
+            params = data.get("params") if isinstance(data.get("params"), dict) else {}
+            self._play_identity = (str(params.get("id") or ""),
+                                   str(params.get("tenant_id") or ""),
+                                   str(params.get("phone") or params.get("verifyphone") or ""))
+            if not self._play_identity[0]:
+                raise AitaAuthError("AITA 账号身份读取失败，无法签署播放地址")
+        user_id, tenant_id, phone = self._play_identity
+        signed = sign_media_url(url, user_id, tenant_id, phone, str(int(time.time())))
+        return signed, media_request_headers()
+
+    def ensure_auth(self, courseID=None) -> bool:
+        # courseID is accepted and ignored: AITA auth is account-wide. Keeping the
+        # parameter makes yanhe and AITA providers share one call shape.
         if self.has_auth():
             try:
                 self.get_my_courses(page=1, page_size=1)

@@ -10,7 +10,9 @@ uv run python main.py --platform aita --tracks main,student 106238
 uv run python webui_interface.py
 ```
 
-`--tracks` 可选 `main,vga,student,bluetooth,main_audio,vga_audio`，分别代表教师机位、屏幕、学生机位、独立音轨、教师视频内嵌音频和屏幕视频内嵌音频。传入课程 ID 时会选择该课程全部课次；传入带 `sub_id` 的完整播放页 URL 时只选该课次。非终端下未给 `--tracks` 仍会提示选择课次；给出 `--tracks` 与课程参数可直接运行。终端中不传平台参数会先在 TUI 选择旧站或 AITA。WebUI 新建任务时也要先选平台，AITA 搜索仅搜索当前账号“我的课程”。
+`--tracks` 可选 `main,vga,student,bluetooth,main_audio,vga_audio,transcript`，分别代表教师机位、屏幕、学生机位、独立音轨、教师视频内嵌音频、屏幕视频内嵌音频和平台课堂转录。传入课程 ID 时会选择该课程全部课次；传入带 `sub_id` 的完整播放页 URL 时只选该课次。非终端下未给 `--tracks` 仍会提示选择课次；给出 `--tracks` 与课程参数可直接运行。非终端下课程参数留空会列出“我的课程”，按编号选择课程。终端中不传平台参数会先在 TUI 选择旧站或 AITA。WebUI 新建任务时也要先选平台，AITA 搜索仅搜索当前账号“我的课程”。
+
+AITA 平台转录来自服务端 ASR（`search-trans-result`，需要登录会话），勾选 `transcript` 后会把该课次的转录同时保存为 `transcript.srt`、`transcript.txt` 和 `transcript.json`（秒级时间戳来自 `BeginSec`/`EndSec`）。转录与录播是两条独立异步管线：课次可回放不等于转录已发布，未发布时任务会明确失败，稍后重试即可；`--tracks transcript` 也可只下转录。
 
 TUI 的 AITA“我的课程”和“搜索我的课程”会自动逐页收齐课程或匹配结果，再显示在同一个选课列表中；每页 16 门，最多请求 100 页。遇到重复页、读取失败或达到分页上限会显示错误，不把已读取的部分冒充完整列表。旧站维持原有选课方式。
 

@@ -18,7 +18,7 @@ from flask import (
 
 import m3u8dl
 import utils
-from platforms import parse_course_reference, provider_for
+from platforms import AITA, PLATFORMS, YANHE, filter_lessons, parse_course_reference, parse_tracks, provider_for
 
 load_dotenv()
 
@@ -102,12 +102,12 @@ def execute_one_download_task_worker(task_dict, father_queue):
     output = task_dict["output"]
     name = utils.sanitize_filename(task_dict["name"])
     g_father_queue = father_queue
-    if task_dict.get("provider") == "aita":
+    if task_dict.get("provider") == AITA:
         previous_handler = (signal.signal(signal.SIGTERM, _cancel_aita_worker)
                             if os.name == "posix" else None)
         try:
             from aita_download import download_lesson
-            client = provider_for("aita")
+            client = provider_for(AITA)
             try:
                 download_lesson(task_dict["lesson"], name, task_dict["tracks"],
                                 progress_callback=executor_progress_callback, client=client)
@@ -231,8 +231,8 @@ def index():
 
 
 def _request_platform(data):
-    platform = data.get("platform", "yanhe")
-    if platform not in ("yanhe", "aita"):
+    platform = data.get("platform", YANHE)
+    if platform not in PLATFORMS:
         raise ValueError("未知平台")
     return platform
 
@@ -242,7 +242,7 @@ def _error_response(exc, platform, status=500):
     from aita_client import AitaAuthError
     if isinstance(exc, AitaAuthError):
         return jsonify({"code": 403, "msg": "AITA 认证失败，请重新登录或导入 cookie"}), 403
-    msg = "AITA 读取失败，请查看本地服务端日志" if platform == "aita" else "旧延河请求失败，请查看本地服务端日志"
+    msg = "AITA 读取失败，请查看本地服务端日志" if platform == AITA else "旧延河请求失败，请查看本地服务端日志"
     return jsonify({"code": status, "msg": msg}), status
 
 
@@ -255,23 +255,22 @@ def get_course():
         provider = provider_for(platform)
         auth = data.get("auth", "")
         if auth:
-            if platform == "aita":
+            if platform == AITA:
                 provider.set_auth(auth)
             else:
                 utils.write_auth(auth)
-        authenticated = (provider.ensure_auth(courseID=course_id) if platform == "yanhe"
-                         else provider.ensure_auth())
+        authenticated = provider.ensure_auth(courseID=course_id)
         if not authenticated:
             return jsonify({"code": 403, "msg": "认证失败，请重新登录"}), 403
         videoList, courseName, professor = provider.get_course_info(courseID=course_id)
         if sub_id:
-            videoList = [v for v in videoList if str(v.get("id")) == sub_id]
+            videoList = filter_lessons(videoList, sub_id)
             if not videoList:
                 raise ValueError("课程中没有指定课次")
     except ValueError as exc:
         return jsonify({"code": 400, "msg": str(exc)}), 400
     except Exception as exc:
-        return _error_response(exc, data.get("platform", "yanhe"))
+        return _error_response(exc, data.get("platform", YANHE))
     return jsonify(
         {"code": 0, "videoList": videoList, "courseName": courseName, "professor": professor}
     )
@@ -286,18 +285,16 @@ def new_task():
         course_id, sub_id = parse_course_reference(data.get("course_id"), platform)
         provider = provider_for(platform)
         videoList, courseName, professor = provider.get_course_info(courseID=course_id)
-        if sub_id:
-            videoList = [v for v in videoList if str(v.get("id")) == sub_id]
+        videoList = filter_lessons(videoList, sub_id)
         selected = [int(s) for s in str(data.get("course_number", "")).split(",") if s.strip()]
         if not selected or any(i < 0 or i >= len(videoList) for i in selected):
             raise ValueError("请至少选择一个有效课次")
-        if platform == "aita":
-            from main import parse_tracks
+        if platform == AITA:
             tracks = parse_tracks(data.get("tracks", "main"))
     except (ValueError, TypeError, KeyError) as exc:
         return jsonify({"code": 400, "msg": str(exc)}), 400
     except Exception as exc:
-        return _error_response(exc, data.get("platform", "yanhe"))
+        return _error_response(exc, data.get("platform", YANHE))
     download_version = data.get("download_version", "1")
     download_audio = data.get("download_audio", "2")
     ret_id = []
@@ -322,9 +319,9 @@ def new_task():
             "provider": platform,
         }
 
-        if platform == "aita":
+        if platform == AITA:
             task_status["lesson"] = {
-                "provider": "aita", "course_id": c.get("course_id", course_id),
+                "provider": AITA, "course_id": c.get("course_id", course_id),
                 "id": c["id"], "title": c["title"],
             }
             task_status["tracks"] = tracks.copy()
@@ -385,10 +382,10 @@ def sso_login():
     注意: Tier 3 有头浏览器会弹窗, 可能耗时几分钟, threaded 模式下不阻塞其他请求。
     """
     data = request.json or {}
-    platform = data.get("platform", "yanhe")
-    if platform == "aita":
+    platform = data.get("platform", YANHE)
+    if platform == AITA:
         try:
-            client = provider_for("aita")
+            client = provider_for(AITA)
             if data.get("auth"):
                 client.set_auth(data["auth"])
             elif data.get("student_id") and data.get("password"):
@@ -397,8 +394,8 @@ def sso_login():
                 return jsonify({"code": 403, "msg": "AITA 认证失败，请重新登录或导入 cookie"}), 403
             return jsonify({"code": 0, "msg": "AITA 登录成功"})
         except Exception as exc:
-            return _error_response(exc, "aita")
-    if platform != "yanhe":
+            return _error_response(exc, AITA)
+    if platform != YANHE:
         return jsonify({"code": 400, "msg": "未知平台"}), 400
     student_id = data.get("student_id", "") or None
     password = data.get("password", "") or None
@@ -442,7 +439,7 @@ def search_courses():
     page = int(request.args.get("page", 1))
     page_size = int(request.args.get("page_size", 16))
     semesters_str = request.args.get("semesters", "")
-    platform = request.args.get("platform", "yanhe")
+    platform = request.args.get("platform", YANHE)
     semesters = [s for s in semesters_str.split(",") if s.strip()] if semesters_str else None
     try:
         provider = provider_for(platform)
@@ -460,7 +457,7 @@ def my_courses():
     """获取个人录播课程"""
     page = int(request.args.get("page", 1))
     page_size = int(request.args.get("page_size", 16))
-    platform = request.args.get("platform", "yanhe")
+    platform = request.args.get("platform", YANHE)
     try:
         provider = provider_for(platform)
         if not provider.ensure_auth():
@@ -475,7 +472,7 @@ def my_courses():
 @app.route("/semesters")
 def semesters():
     """获取学期标签列表"""
-    platform = request.args.get("platform", "yanhe")
+    platform = request.args.get("platform", YANHE)
     try:
         result = provider_for(platform).get_semesters()
         return jsonify({"code": 0, "data": result})
