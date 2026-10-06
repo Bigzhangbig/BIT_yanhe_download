@@ -368,9 +368,31 @@ class AitaClientTests(unittest.TestCase):
         self.assertEqual(len(session.calls), 1)  # identity cached after first call
 
     def test_signed_media_without_identity_fails_explicitly(self):
-        client, _ = self.client((200, {"code": 200, "params": {}}))
+        empty = (200, {"code": 200, "params": {}})
+        client, _ = self.client(empty, empty)  # 身份链探测两个端点，各给一个空响应
         with self.assertRaisesRegex(AitaAuthError, "身份"):
             client.signed_media("https://aita.yanhekt.cn/play/a.m3u8")
+
+    def test_signed_media_falls_back_to_user_info_when_infosimple_is_null(self):
+        # 2026-10-06 实测：部分会话形态下 infosimple 返回 data:null（无 params），
+        # /userapi/v1/info 仍带 id/tenant_id/phone —— 回退链必须接住。
+        empty = (200, {"code": 200, "data": None})
+        full = (200, {"code": 200, "params": {"id": 258254, "tenant_id": 21,
+                                              "phone": "13800015189"}})
+        client, session = self.client(empty, full)
+        signed, headers = client.signed_media("https://aita.yanhekt.cn/play/a.mp4")
+        self.assertRegex(signed, r"\?t=258254-\d+-[0-9a-f]{32}$")
+        self.assertEqual(headers, {"User-Agent": PLAY_UA, "Referer": PLAY_REFERER})
+        client.signed_media("https://aita.yanhekt.cn/play/b.mp4")
+        self.assertEqual(len(session.calls), 2)  # 身份缓存，不重取
+
+    def test_signed_media_rejects_verifyphone_flag_as_phone(self):
+        # verifyphone 是 "0"/"1" 标志位：拿它当 phone 签名会静默产出坏令牌。
+        flag_only = (200, {"code": 200, "params": {"id": 258254, "tenant_id": 21,
+                                                   "phone": "", "verifyphone": "0"}})
+        client, _ = self.client(flag_only, flag_only)
+        with self.assertRaisesRegex(AitaAuthError, "身份"):
+            client.signed_media("https://aita.yanhekt.cn/play/a.mp4")
 
     def test_api_requests_stay_on_aita_origin(self):
         client, session = self.client(vlab([]))
