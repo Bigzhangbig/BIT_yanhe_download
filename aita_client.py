@@ -30,6 +30,7 @@ TERMS = "/courseapi/index.php/v2/course/get-term-years"
 SUB_INFO = "/courseapi/v3/portal-home-setting/get-sub-info"
 TRANSCRIPT = "/courseapi/v3/web-socket/search-trans-result"
 INFOSIMPLE = "/userapi/v1/infosimple"
+USER_INFO = "/userapi/v1/info"
 # Media requests must look like the web player: the edge rejects unknown
 # clients regardless of the play token, but needs no credentials.
 PLAY_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
@@ -247,6 +248,12 @@ def sign_media_url(url: str, user_id, tenant_id, phone: str, timestamp: str) -> 
 
 def media_request_headers() -> dict:
     return {"User-Agent": PLAY_UA, "Referer": PLAY_REFERER}
+
+
+def _phone_shaped(value) -> bool:
+    """Accept only phone-like strings; flags such as verifyphone="0" must not sign."""
+    text = str(value or "")
+    return len(text) >= 7 and text.isdigit()
 
 
 def _choose(items, *, prefer_mp4=True):
@@ -548,19 +555,35 @@ class AitaClient:
     def signed_media(self, url: str) -> tuple[str, dict]:
         """Return (play-authenticated URL, required request headers) for one media URL.
 
-        The play token signs the URL path with the account identity from
-        /userapi/v1/infosimple and is minted at request time, like the web
-        player. The edge additionally requires a browser-like User-Agent and a
-        same-site Referer, but no cookies.
+        The play token signs the URL path with the account identity and is
+        minted at request time, like the web player. The edge additionally
+        requires a browser-like User-Agent and a same-site Referer, but no
+        cookies (2026-10-06 cross-verification: sending session cookies with a
+        plain-requests client turns a valid token into 403).
+
+        Identity resolution: /userapi/v1/infosimple first; some session shapes
+        get `data: null` there (params missing), so fall back to
+        /userapi/v1/info which has proven to carry id/tenant_id/phone. Only a
+        phone-shaped string (>=7 digits) is accepted — `verifyphone` is a
+        "0"/"1" flag, never a phone, and must not leak into the digest.
         """
         if self._play_identity is None:
-            data = self._request(INFOSIMPLE)
-            params = data.get("params") if isinstance(data.get("params"), dict) else {}
-            self._play_identity = (str(params.get("id") or ""),
-                                   str(params.get("tenant_id") or ""),
-                                   str(params.get("phone") or params.get("verifyphone") or ""))
-            if not self._play_identity[0]:
-                raise AitaAuthError("AITA 账号身份读取失败，无法签署播放地址")
+            chosen = None
+            for endpoint in (INFOSIMPLE, USER_INFO):
+                try:
+                    data = self._request(endpoint)
+                except AitaError:
+                    continue
+                params = data.get("params") if isinstance(data.get("params"), dict) else {}
+                if str(params.get("id") or "") and _phone_shaped(params.get("phone")):
+                    chosen = params
+                    break
+            if chosen is None:
+                raise AitaAuthError("AITA 账号身份读取失败（infosimple 与 user/info "
+                                    "均未给出可用身份），无法签署播放地址")
+            self._play_identity = (str(chosen.get("id") or ""),
+                                   str(chosen.get("tenant_id") or ""),
+                                   str(chosen.get("phone") or ""))
         user_id, tenant_id, phone = self._play_identity
         signed = sign_media_url(url, user_id, tenant_id, phone, str(int(time.time())))
         return signed, media_request_headers()
