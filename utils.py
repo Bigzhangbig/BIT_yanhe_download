@@ -3,6 +3,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 import sys
 import time
 from collections import Counter
@@ -321,12 +322,19 @@ def download_audio(url, path, name):
     url = add_signature_for_url(url, token, *getSignature())
     _headers = headers.copy()
     _headers["Host"] = "cvideo.yanhekt.cn"
-    res = requests.get(url, headers=_headers)
-    while res.status_code != 200:
-        time.sleep(0.1)
-        res = requests.get(url, headers=_headers)
-    with open(f"{path}/{sanitize_filename(name)}.aac", "wb") as f:
-        f.write(res.content)
+    for attempt in range(3):
+        res = requests.get(url, headers=_headers, timeout=(5, 60))
+        if res.status_code == 200 and res.content:
+            break
+        if attempt == 2 or 400 <= res.status_code < 500:
+            raise RuntimeError(f"Audio unavailable or empty (HTTP {res.status_code})")
+        time.sleep(0.5 * (attempt + 1))
+    dest = os.path.join(path, sanitize_filename(name) + ".aac")
+    with tempfile.TemporaryDirectory(dir=path) as stage:
+        temp = os.path.join(stage, "audio.aac")
+        with open(temp, "wb") as f:
+            f.write(res.content)
+        os.replace(temp, dest)
 
 
 def app_dir():

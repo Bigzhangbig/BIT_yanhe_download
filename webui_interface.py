@@ -66,7 +66,8 @@ def executor_progress_callback(cur, tot, merge_status):
             "uuid": current_task_uuid,
             "cur": cur,
             "tot": tot,
-            "merge_status": merge_status,
+            # A track completion is not a task completion.
+            "merge_status": min(merge_status, 1),
         }
     )
     # print({
@@ -80,10 +81,10 @@ def executor_progress_callback(cur, tot, merge_status):
 
 def execute_one_download_task_worker(task_dict, father_queue):
     global current_task_uuid, g_father_queue
-    print(f"downloading task {task_dict}")
+    print("Starting queued download")
     current_task_uuid = task_dict["uuid"]
     output = task_dict["output"]
-    name = task_dict["name"]
+    name = utils.sanitize_filename(task_dict["name"])
     g_father_queue = father_queue
     if task_dict.get("download_type") == "3":
         # 双轨合并: main + vga + 蓝牙 -> mkv
@@ -120,44 +121,52 @@ def execute_one_download_task_worker(task_dict, father_queue):
     return
 
 
-def execute_tasks():
-    global all_task_status
+def run_queued_task(task):
+    """Only the parent may publish a terminal state, after all tracks and muxing."""
     queue = multiprocessing.Queue()
-    while True:
+    process = multiprocessing.Process(target=execute_one_download_task_worker, args=(task, queue))
+    try:
+        process.start()
         try:
-            task = task_queue.get(timeout=1)
-            task_uuid = task["uuid"]
-            task_obj, task_id = find_all_task_by_uuid(task_uuid)
-            if task_obj["canceled"] is True:
-                all_task_status.pop(task_id)
-                continue
-            process = multiprocessing.Process(
-                target=execute_one_download_task_worker, args=(task_obj, queue)
-            )
-            process.start()
-            while True:
-                if all_task_status[task_id]["canceled"]:
-                    print("task canceled, terminate subprocess...")
+            while process.is_alive():
+                if task["canceled"]:
                     process.terminate()
-                    all_task_status.pop(task_id)
                     break
                 try:
-                    msg = queue.get_nowait()
-                    update_obj, update_id = find_all_task_by_uuid(msg["uuid"])
-                    all_task_status[update_id]["cur"] = msg["cur"]
-                    all_task_status[update_id]["tot"] = msg["tot"]
-                    all_task_status[update_id]["merge_status"] = msg["merge_status"]
+                    message = queue.get(timeout=0.1)
                 except Empty:
-                    if process.is_alive() is False:
-                        break
-                    time.sleep(0.1)
                     continue
-                except TypeError:
-                    continue
-        except Empty:
-            continue
-        except TypeError:
-            continue
+                if message["uuid"] == task["uuid"]:
+                    task.update({key: message[key] for key in ("cur", "tot", "merge_status")})
+        finally:
+            if process.is_alive():
+                process.terminate()
+            process.join()
+        if not task["canceled"]:
+            task["merge_status"] = 2 if process.exitcode == 0 else -1
+            if process.exitcode == 0:
+                task["cur"] = task["tot"] = max(1, task["tot"])
+    finally:
+        queue.close()
+
+
+def execute_tasks():
+    while True:
+        task_uuid = task_queue.get()["uuid"]
+        try:
+            found = find_all_task_by_uuid(task_uuid)
+            if not found:
+                continue
+            task, _ = found
+            if not task["canceled"]:
+                try:
+                    run_queued_task(task)
+                except (OSError, EOFError, RuntimeError, ValueError):
+                    task["merge_status"] = -1
+            if task["canceled"] and task in all_task_status:
+                all_task_status.remove(task)
+        finally:
+            task_queue.task_done()
 
 
 @app.route("/")
@@ -256,12 +265,14 @@ def get_status():
 def kill_task():
     global all_task_status
     uuid = request.args.get("uuid")
-    task, id = find_all_task_by_uuid(uuid)
-    if task["merge_status"] == 2:
-        # if already finished
-        all_task_status.pop(id)
+    found = find_all_task_by_uuid(uuid)
+    if not found:
         return jsonify({"status": "ok"})
-    all_task_status[id]["canceled"] = True
+    task, _ = found
+    if task["merge_status"] in (2, -1):
+        all_task_status.remove(task)
+    else:
+        task["canceled"] = True
     return jsonify({"status": "ok"})
 
 

@@ -224,6 +224,7 @@ function getDownloadStatusText(task_obj) {
   if (cancel) {
     return "已取消";
   }
+  if (merge_status === -1) return "下载未完成，请检查后重试";
   if (merge_status == 0) {
     if (cur == 0) {
       return "等待中...";
@@ -287,7 +288,7 @@ setInterval(() => {
       `${task_obj["uuid"]}-progress`
     );
     status_ele.innerText = getDownloadStatusText(task_obj);
-    const progress = (100 * task_obj["cur"]) / task_obj["tot"];
+    const progress = task_obj["tot"] ? (100 * task_obj["cur"]) / task_obj["tot"] : 0;
     progress_ele.style.width = `${progress.toFixed(2)}%`;
   };
   const removeCanceledElement = (uuid_arr) => {

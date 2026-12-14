@@ -114,6 +114,7 @@ def _download_one(c, name):
     - 蓝牙 .aac 跟随: 合并时用 name+"-main" 命名 (与历史兼容)，单视频时用 name 命名
     - 音频轨 want_main_audio / want_vga_audio 只在合并 mkv 时或 0 视频时生效
     """
+    name = utils.sanitize_filename(name)
     want_main = _TRACKS["want_main"]
     want_vga = _TRACKS["want_vga"]
     want_bluetooth = _TRACKS["want_bluetooth"]

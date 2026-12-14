@@ -23,8 +23,9 @@ class MergeToMkvTest(unittest.TestCase):
 
     def _run_merge(self, **kwargs):
         """运行 merge_to_mkv 并捕获 ffmpeg 命令。"""
-        with patch("m3u8dl.run") as mock_run:
+        with patch("m3u8dl._mux_atomic") as mock_run:
             defaults = {
+                "keep_intermediate": True,
                 "main_mp4": "/tmp/main.mp4",
                 "vga_mp4": "/tmp/vga.mp4",
                 "audio_aac": None,
@@ -105,7 +106,7 @@ class MergeToMkvTest(unittest.TestCase):
 
     def test_cleanup_skips_none(self):
         """main/vga 路径为 None 时 cleanup 不应崩 (实际合并通常不会 None, 但容错)"""
-        with patch("m3u8dl.run"), patch("m3u8dl.os.path.exists", return_value=False), \
+        with patch("m3u8dl._mux_atomic"), patch("m3u8dl.os.path.exists", return_value=False), \
              patch("m3u8dl.os.remove") as rm:
             m3u8dl.merge_to_mkv(
                 "/tmp/main.mp4", None, None, "/tmp/out.mkv",

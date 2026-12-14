@@ -5,6 +5,7 @@ import re
 import signal
 import sys
 import threading
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from subprocess import run
@@ -70,7 +71,7 @@ class M3u8Download:
             self._workDir,
             utils.sanitize_filename(self._name),
         )
-        if os.path.exists(self._file_path + ".mp4"):
+        if os.path.isfile(self._file_path + ".mp4") and os.path.getsize(self._file_path + ".mp4") > 0:
             print(f"File '{self._file_path}.mp4' already exists, skip download")
             self._progress_callback(100, 100, 2)
             return
@@ -136,7 +137,7 @@ class M3u8Download:
         self._stop_signature_update.set()
         signature_thread.join(timeout=1)
         monitor_thread.join(timeout=1)
-        if self._success_sum == self._ts_sum:
+        if self._ts_sum > 0 and self._success_sum == self._ts_sum and not self._failed_ts:
             self._progress_callback(self._success_sum, self._ts_sum, 1)
             self.output_mp4()
             self.delete_file()
@@ -153,6 +154,8 @@ class M3u8Download:
                     print(f"- {error}")
                 if len(self._failed_ts) > 8:
                     print(f"- ... and {len(self._failed_ts) - 8} more")
+
+            raise RuntimeError(f"Download incomplete: {self._success_sum}/{self._ts_sum} segments")
 
     def _print_progress(self) -> None:
         sys.stdout.write(
@@ -294,7 +297,7 @@ class M3u8Download:
         """
         下载 .ts 文件
         """
-        if os.path.exists(name):
+        if os.path.isfile(name) and os.path.getsize(name) > 0:
             tmp_name = name + ".part"
             # A stale .part may be left from a previous interrupted run.  If
             # the final .ts already exists, the .part is not needed and would
@@ -349,7 +352,7 @@ class M3u8Download:
                             if chunk:
                                 ts.write(chunk)
                                 written += len(chunk)
-                    if expected and written != expected:
+                    if not written or (expected and written != expected):
                         raise Exception(
                             f"Incomplete segment ({written}/{expected} bytes)"
                         )
@@ -447,6 +450,8 @@ class M3u8Download:
                 check=True,
             )
         try:
+            if not os.path.getsize(tmp_output_file):
+                raise RuntimeError("Empty mp4 output")
             os.replace(tmp_output_file, output_file)
         except Exception:
             if os.path.exists(tmp_output_file):
@@ -459,6 +464,19 @@ class M3u8Download:
             os.remove(os.path.join(self._file_path, item))
         os.removedirs(self._file_path)
         os.remove(self._file_path + ".m3u8")
+
+
+def _mux_atomic(cmd, output):
+    """Do not remove input tracks until a nonempty final container exists."""
+    if os.path.lexists(output):
+        raise FileExistsError(output)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(output))) as stage:
+        pending = os.path.join(stage, "output.mkv")
+        run([*cmd, pending], check=True)
+        if not os.path.isfile(pending) or not os.path.getsize(pending):
+            raise RuntimeError("Missing or empty mkv output")
+        # Same filesystem, atomic and refuses to replace a concurrently created file.
+        os.link(pending, output)
 
 
 def merge_to_mkv(main_mp4, vga_mp4, audio_aac, output_mkv, keep_intermediate=False, vga_offset=0.0,
@@ -499,8 +517,7 @@ def merge_to_mkv(main_mp4, vga_mp4, audio_aac, output_mkv, keep_intermediate=Fal
     ]
     for i, title in enumerate(audio_titles):
         cmd += [f"-metadata:s:a:{i}", f"title={title}"]
-    cmd.append(output_mkv)
-    run(cmd, check=True)
+    _mux_atomic(cmd, output_mkv)
     # 清理中间文件
     if not keep_intermediate:
         for f in (main_mp4, vga_mp4):
