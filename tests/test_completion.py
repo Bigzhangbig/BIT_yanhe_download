@@ -66,7 +66,8 @@ class CompletionTests(unittest.TestCase):
             main, vga, out = [Path(td) / name for name in ('camera.mp4', 'vga.mp4', 'lesson.mkv')]
             main.write_bytes(b'cam')
             vga.write_bytes(b'vga')
-            with patch('m3u8dl.run', side_effect=lambda cmd, **kw: Path(cmd[-1]).write_bytes(b'mkv')):
+            with patch('m3u8dl.utils.get_ffmpeg_command', return_value='ffmpeg'), \
+                    patch('m3u8dl.run', side_effect=lambda cmd, **kw: Path(cmd[-1]).write_bytes(b'mkv')):
                 m3u8dl.merge_to_mkv(str(main), str(vga), None, str(out))
             self.assertEqual(out.read_bytes(), b'mkv')
             self.assertFalse(main.exists() or vga.exists())
@@ -76,7 +77,8 @@ class CompletionTests(unittest.TestCase):
             main, vga, out = [Path(td) / name for name in ('camera.mp4', 'vga.mp4', 'lesson.mkv')]
             main.write_bytes(b'cam')
             vga.write_bytes(b'vga')
-            with patch('m3u8dl.run', side_effect=lambda cmd, **kw: Path(cmd[-1]).touch()):
+            with patch('m3u8dl.utils.get_ffmpeg_command', return_value='ffmpeg'), \
+                    patch('m3u8dl.run', side_effect=lambda cmd, **kw: Path(cmd[-1]).touch()):
                 with self.assertRaises(RuntimeError):
                     m3u8dl.merge_to_mkv(str(main), str(vga), None, str(out))
             self.assertTrue(main.exists() and vga.exists())
