@@ -355,9 +355,11 @@ def _media_segment(url: str, destination: Path, kind: str, progress_callback=Non
             parts = _download_signed_hls(signed_url, extra_headers, sign, destination, kind, progress_callback)
             joined = _join(parts, destination, kind)
             if not destination.exists():
+                # 单分片 HLS 时 _join 直接返回该分片，os.replace 会把它移走；
+                # 必须在移动前取来源哈希，否则 _verified_record 找不到分片文件。
+                inputs = [_verified_record(part)["sha256"] for part in parts]
                 os.replace(joined, destination)
-                _write_record(destination, url_sha256=_source_id(url),
-                              inputs=[_verified_record(part)["sha256"] for part in parts], kind=kind)
+                _write_record(destination, url_sha256=_source_id(url), inputs=inputs, kind=kind)
             _check_hls_duration(destination, _probe(destination, kind), duration)
             shutil.rmtree(destination.parent / (destination.name + ".hls"), ignore_errors=True)
         else:
@@ -502,10 +504,14 @@ def download_lesson(lesson, name, tracks, *, output_root="output", progress_call
     # Play-auth signing is client-provided so plain test doubles keep working.
     sign = client.signed_media if hasattr(client, "signed_media") else None
     media = None
+    fallbacks = {}
     needed = []
     double_video = False
     if want_media:
-        media = client.get_lesson_media(course_id, sub_id)
+        if hasattr(client, "get_lesson_media_with_fallbacks"):
+            media, fallbacks = client.get_lesson_media_with_fallbacks(course_id, sub_id)
+        else:
+            media = client.get_lesson_media(course_id, sub_id)
         double_video = selected["main"] and selected["vga"]
         needed = [key for key, wanted in selected.items() if wanted]
         if bluetooth:
@@ -515,12 +521,12 @@ def download_lesson(lesson, name, tracks, *, output_root="output", progress_call
         if vga_audio and not double_video:
             needed.append("vga")
         for key in dict.fromkeys(needed):
-            if not media.get(key):
+            if not media.get(key) and not fallbacks.get(key):
                 raise AitaDownloadError(f"所选{labels[key]}轨道在该课次没有可下载媒体")
     root = (Path(output_root) / f"{_safe_name(name)}-{_safe_name(course_id)}-{_source_id(str(course_id))[:8]}"
             / f"{_safe_name(lesson.get('title') or '课次')}-{_safe_name(sub_id)}-{_source_id(str(sub_id))[:8]}")
     root.mkdir(parents=True, exist_ok=True)
-    total = sum(len(media[key]) for key in dict.fromkeys(needed)) + 1 + (1 if want_transcript else 0)
+    total = sum(len(media.get(key) or fallbacks.get(key) or []) for key in dict.fromkeys(needed)) + 1 + (1 if want_transcript else 0)
     done = 0
     def progress(state=0):
         if progress_callback:
@@ -536,34 +542,57 @@ def download_lesson(lesson, name, tracks, *, output_root="output", progress_call
         done += 1
         progress()
     paths = {}
+    def order(item):
+        value = item.get("start_time")
+        if isinstance(value, (int, float)):
+            return (0, float(value))
+        if value is None:
+            return (2, "")
+        try:
+            return (0, float(value))
+        except (TypeError, ValueError):
+            pass
+        return (1, str(value))
     for key in dict.fromkeys(needed):
-        def order(item):
-            value = item.get("start_time")
-            if isinstance(value, (int, float)):
-                return (0, float(value))
-            if value is None:
-                return (2, "")
+        kind = "audio" if key == "audio" else "video"
+        suffix = ".aac" if key == "audio" else ".mp4"
+        attempts = [entries for entries in (media.get(key), fallbacks.get(key)) if entries]
+        if not attempts:
+            raise AitaDownloadError(f"所选{labels[key]}轨道在该课次没有可下载媒体")
+        done_at_start = done
+        last_error = None
+        for attempt_index, entries in enumerate(attempts):
+            if attempt_index:
+                # 首选直链失败（如 frim_files MP4 404），回退同机位 HLS：
+                # 重置本课次进度计数并清理失败尝试留下的分段/合并残留，避免来源校验冲突。
+                done = done_at_start
+                for pattern in (f"{key}-[0-9][0-9][0-9]*", f"{key}-all*"):
+                    for stale in root.glob(pattern):
+                        if stale.is_dir():
+                            shutil.rmtree(stale, ignore_errors=True)
+                        else:
+                            stale.unlink(missing_ok=True)
             try:
-                return (0, float(value))
-            except (TypeError, ValueError):
-                pass
-            return (1, str(value))
-        entries = sorted(media[key], key=order)
-        parts = []
-        for index, item in enumerate(entries, 1):
-            url = item.get("url")
-            if not url:
-                raise AitaDownloadError(f"{labels[key]}第 {index} 段缺少播放地址")
-            suffix = ".aac" if key == "audio" else ".mp4"
-            target = root / f"{key}-{index:03d}{suffix}"
-            def byte_progress(current, length, _state):
-                if progress_callback and length:
-                    progress_callback(done + current / length, total, 0)
-            parts.append(_media_segment(url, target, "audio" if key == "audio" else "video", byte_progress,
-                                        item.get("duration"), sign=sign))
-            done += 1
-            progress()
-        paths[key] = _join(parts, root / f"{key}-all{'.aac' if key == 'audio' else '.mp4'}", "audio" if key == "audio" else "video")
+                parts = []
+                for index, item in enumerate(sorted(entries, key=order), 1):
+                    url = item.get("url")
+                    if not url:
+                        raise AitaDownloadError(f"{labels[key]}第 {index} 段缺少播放地址")
+                    target = root / f"{key}-{index:03d}{suffix}"
+                    def byte_progress(current, length, _state):
+                        if progress_callback and length:
+                            progress_callback(done + current / length, total, 0)
+                    parts.append(_media_segment(url, target, kind, byte_progress,
+                                                item.get("duration"), sign=sign))
+                    done += 1
+                    progress()
+                paths[key] = _join(parts, root / f"{key}-all{suffix}", kind)
+                break
+            except AitaDownloadError as exc:
+                last_error = exc
+                continue
+        else:
+            raise last_error
     if double_video:
         from m3u8dl import merge_to_mkv
         if main_audio and "audio" not in [s.get("codec_type") for s in _probe(paths["main"], "video").get("streams", [])]:

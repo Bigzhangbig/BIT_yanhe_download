@@ -350,6 +350,31 @@ class AitaClientTests(unittest.TestCase):
         self.assertEqual(client.get_lesson_media(1, 2)["main"][0]["url"],
                          "https://aita.yanhekt.cn/play/segment.mp4")
 
+    def test_media_with_fallbacks_exposes_hls_when_primary_is_direct_mp4(self):
+        # 教师机位 frim_files MP4 可能已被源站清理(404)，而同机位 HLS 仍可播放：
+        # 首选契约不变(仍 MP4)，但备用源必须保留同机位 HLS 供下载层回退。
+        media = {"code": 0, "data": {
+            "content": {"playback": {"url": "/play/frim_files/teacher/full.mp4"},
+                        "save_playback": {"contents": "/play/teacher/all.m3u8"}},
+            "video_list": [{"type": 3, "preview_url": "/play/teacher/all.m3u8"}],
+            "segment_video_list": [{"teacher_list": {"type": 3, "preview_url": "/play/teacher/all.m3u8"}}]}}
+        client, _ = self.client((200, media))
+        primary, fallbacks = client.get_lesson_media_with_fallbacks(1, 2)
+        self.assertEqual(primary["main"][0]["url"],
+                         "https://aita.yanhekt.cn/play/frim_files/teacher/full.mp4")
+        self.assertEqual([x["url"] for x in fallbacks["main"]],
+                         ["https://aita.yanhekt.cn/play/teacher/all.m3u8"])
+        client2, _ = self.client((200, media))
+        self.assertEqual(client2.get_lesson_media(1, 2)["main"][0]["url"],
+                         "https://aita.yanhekt.cn/play/frim_files/teacher/full.mp4")
+
+    def test_media_with_fallbacks_empty_when_primary_already_hls(self):
+        client, _ = self.client((200, {"code": 0, "data": {
+            "video_list": [{"type": 3, "preview_url": "/play/teacher/all.m3u8"}]}}))
+        primary, fallbacks = client.get_lesson_media_with_fallbacks(1, 2)
+        self.assertEqual(primary["main"][0]["url"], "https://aita.yanhekt.cn/play/teacher/all.m3u8")
+        self.assertEqual(fallbacks["main"], [])
+
     def test_sign_media_url_matches_player_algorithm(self):
         # Digest precomputed from the cmcPlayer formula: md5(path+uid+tenant+reversed(phone)+ts).
         signed = sign_media_url("https://aita.yanhekt.cn/play/a.m3u8", "7", "21",

@@ -644,6 +644,79 @@ class SignedMediaTests(unittest.TestCase):
         record = json.loads(Path(result[0] + ".source.json").read_text())
         self.assertEqual(record["url_sha256"], hashlib.sha256(url.encode()).hexdigest())
 
+    def test_dead_mp4_falls_back_to_same_track_hls(self):
+        # frim_files 直链 MP4 已 404，同机位 HLS 仍可下载：下载层必须回退而非失败。
+        MediaHandler.requests.clear()
+        playlist = self.root / "fb.m3u8"
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(self.clip),
+                        "-c:v", "libx264", "-c:a", "copy", "-hls_time", "0.5",
+                        "-hls_playlist_type", "vod",
+                        "-hls_segment_filename", str(self.root / "fb%d.ts"), str(playlist)], check=True)
+        MediaHandler.files["/fb-vod4"] = playlist.read_bytes()
+        for segment in self.root.glob("fb*.ts"):
+            MediaHandler.files["/" + segment.name] = segment.read_bytes()
+        MediaHandler.missing_paths.add("/dead.mp4")
+        origin = DownloadFileTests.origin
+
+        class Client(SigningClient):
+            def __init__(self):
+                super().__init__({"main": [{"url": origin + "/dead.mp4", "duration": 1, "start_time": 0}],
+                                  "vga": [], "student": [], "audio": []})
+
+            def get_lesson_media_with_fallbacks(self, *_args):
+                return (self._media,
+                        {"main": [{"url": origin + "/fb-vod4", "duration": 1, "start_time": 0}],
+                         "vga": [], "student": [], "audio": []})
+
+        states = []
+        result = download_lesson(self.lesson(), "课程", {"want_main": True},
+                                 output_root=self.root / "out", client=Client(),
+                                 progress_callback=lambda *a: states.append(a))
+        self.assertEqual(len(result), 1)
+        data = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries",
+                                                   "stream=codec_type", "-of", "json", result[0]]))
+        self.assertIn("video", [s["codec_type"] for s in data["streams"]])
+        self.assertEqual(states[-1][2], 2)
+        paths = [r[0].split("?", 1)[0] for r in MediaHandler.requests]
+        self.assertIn("/dead.mp4", paths)  # 首选直链被探活
+        self.assertTrue(any(p.startswith("/fb") for p in paths))  # 回退 HLS 分片被下载
+        self.assertFalse(list((self.root / "out").rglob("*.hls")))
+
+    def test_working_mp4_does_not_use_fallback(self):
+        MediaHandler.requests.clear()
+        origin = DownloadFileTests.origin
+        MediaHandler.files["/fb-vod4"] = b"#EXTM3U\n"  # 备用源存在但不应被请求
+
+        class Client(SigningClient):
+            def __init__(self):
+                super().__init__({"main": [{"url": origin + "/signed-sample.mp4", "duration": 1, "start_time": 0}],
+                                  "vga": [], "student": [], "audio": []})
+
+            def get_lesson_media_with_fallbacks(self, *_args):
+                return (self._media,
+                        {"main": [{"url": origin + "/fb-vod4", "duration": 1, "start_time": 0}],
+                         "vga": [], "student": [], "audio": []})
+
+        result = download_lesson(self.lesson(), "课程", {"want_main": True},
+                                 output_root=self.root / "out", client=Client())
+        self.assertEqual(len(result), 1)
+        paths = [r[0].split("?", 1)[0] for r in MediaHandler.requests]
+        self.assertIn("/signed-sample.mp4", paths)
+        self.assertFalse(any(p == "/fb-vod4" for p in paths))
+
+    def test_dead_mp4_without_fallback_method_is_clear_failure(self):
+        MediaHandler.missing_paths.add("/dead.mp4")
+
+        class Client(SigningClient):
+            def __init__(self):
+                super().__init__({"main": [{"url": DownloadFileTests.origin + "/dead.mp4",
+                                            "duration": 1, "start_time": 0}],
+                                  "vga": [], "student": [], "audio": []})
+
+        with self.assertRaisesRegex(Exception, "404|播放|不可用"):
+            download_lesson(self.lesson(), "课程", {"want_main": True},
+                            output_root=self.root / "out", client=Client())
+
 
 if __name__ == "__main__":
     unittest.main()
