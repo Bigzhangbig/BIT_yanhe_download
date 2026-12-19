@@ -469,7 +469,14 @@ class AitaClient:
                                info.get("Teacher") or info.get("teacher") or info.get("lecturer_name"))
         return lessons, name, primary or "未知教师"
 
-    def get_lesson_media(self, course_id, sub_id) -> dict[str, list[dict]]:
+    def _resolve_lesson_media(self, course_id, sub_id):
+        """Parse lesson media into (primary, fallbacks).
+
+        primary keeps the MP4-first contract. fallbacks[track] lists same-track HLS
+        sources the download layer can retry when a preferred direct MP4/AAC source
+        is unavailable (e.g. a cleaned-up frim_files MP4 returns 404 while the HLS
+        locator still plays). The client never probes media itself.
+        """
         data = self._request(SUB_INFO, {"course_id": course_id, "sub_id": sub_id})
         if str(data.get("code")) != "0":
             raise AitaError("AITA 课次媒体响应失败")
@@ -508,6 +515,7 @@ class AitaClient:
                 segment_media[track].extend(_choose(candidates))
         full_lesson["audio"].extend(_entries(info.get("audio_list") or [], duration=None))
         output = {}
+        fallbacks = {}
         for track in full_lesson:
             complete = _choose(full_lesson[track])
             parts = _choose(segment_media[track], prefer_mp4=False)
@@ -521,9 +529,34 @@ class AitaClient:
                 output[track] = segment_mp4 or complete
             else:
                 output[track] = parts or complete
-        if not any(output.values()):
+            # 直链 MP4/AAC 可能已被源站清理（frim_files 返回 404），而同机位 HLS 仍在。
+            # 保留同机位 HLS 作备用源（按 URL 去重，避免把整课 HLS 误当多段），供下载层
+            # 在直链探活失败时回退；不改变首选 MP4 的既有契约。
+            chosen = output[track]
+            chosen_urls = {x["url"] for x in chosen}
+            primary_is_hls = bool(chosen) and all(
+                urlsplit(x["url"]).path.lower().endswith(".m3u8") for x in chosen)
+            hls_alts = _choose(
+                [x for x in (full_lesson[track] + segment_media[track])
+                 if urlsplit(x["url"]).path.lower().endswith(".m3u8") and x["url"] not in chosen_urls],
+                prefer_mp4=False)
+            unique_hls, seen = [], set()
+            for item in hls_alts:
+                if item["url"] not in seen:
+                    seen.add(item["url"])
+                    unique_hls.append(item)
+            fallbacks[track] = unique_hls if (chosen and not primary_is_hls and unique_hls) else []
+        if not any(output.values()) and not any(fallbacks.values()):
             raise AitaError("该 AITA 课次没有可下载媒体")
-        return output
+        return output, fallbacks
+
+    def get_lesson_media(self, course_id, sub_id) -> dict[str, list[dict]]:
+        return self._resolve_lesson_media(course_id, sub_id)[0]
+
+    def get_lesson_media_with_fallbacks(self, course_id, sub_id):
+        """Return (primary, fallbacks); fallbacks[track] are same-track HLS sources
+        to retry when the preferred direct MP4/AAC source is unavailable."""
+        return self._resolve_lesson_media(course_id, sub_id)
 
     def get_lesson_transcript(self, sub_id) -> list[dict]:
         """ASR transcript segments [{begin, end, text}] in seconds from lesson start.
