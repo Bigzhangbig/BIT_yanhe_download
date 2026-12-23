@@ -278,7 +278,7 @@ def kill_task():
 
 @app.route("/sso_login", methods=["POST"])
 def sso_login():
-    """通过 BIT SSO 登录 (3 层 fallback: requests -> headless -> 有头自动启动)。
+    """通过 BIT SSO 登录（默认优先通行密钥: passkey -> requests -> headless -> 有头自动启动）。
     完整处理所有登录场景, 撞 captcha 时自动启动有头浏览器弹窗,
     用户在弹窗中完成登录, 无需终端跑任何脚本。
     注意: Tier 3 有头浏览器会弹窗, 可能耗时几分钟, threaded 模式下不阻塞其他请求。
@@ -297,25 +297,32 @@ def sso_login():
         )
         if rc == EXIT_OK and utils.read_auth():
             if course_id and not utils.test_auth(courseID=course_id):
-                return jsonify({"code": 403, "msg": "SSO 登录成功，但课程验证失败"})
+                return jsonify({"code": 403, "msg": "登录成功，但课程验证失败"})
             return jsonify({"code": 0, "msg": "登录成功"})
         if rc == EXIT_PASSWORD_WRONG:
             return jsonify({"code": 401, "msg": "账号或密码错误, 请检查 .env 中的 STUDENT_ID/PASSWORD"})
-        return jsonify({"code": 401, "msg": f"SSO 登录失败 (exit={rc}), 请重试或检查凭据"})
+        return jsonify({"code": 401, "msg": f"通行密钥/SSO 登录失败 (exit={rc}), 请检查 bit-virtual-passkey.json 或凭据"})
     except Exception as e:
         return jsonify({"code": 401, "msg": str(e)})
 
 
 @app.route("/sso_config")
 def sso_config():
-    """检查 .env 中是否配置了学号和密码"""
+    """检查默认通行密钥文件与 .env 中的学号密码配置"""
     load_dotenv()
+    from passkey_login import resolve_passkey_path
+
+    pk_path = resolve_passkey_path()
+    has_passkey = pk_path.is_file()
     has_student_id = bool(os.getenv("STUDENT_ID"))
     has_password = bool(os.getenv("PASSWORD"))
     return jsonify({
+        "has_passkey": has_passkey,
+        "passkey_file": str(pk_path),
+        "default_method": "passkey" if has_passkey else "password",
         "has_student_id": has_student_id,
         "has_password": has_password,
-        "configured": has_student_id and has_password,
+        "configured": has_passkey or (has_student_id and has_password),
     })
 
 

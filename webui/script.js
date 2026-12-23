@@ -339,9 +339,9 @@ function selectAll(select) {
 async function ssoLogin() {
   const btn = event.target;
   btn.disabled = true;
-  btn.textContent = "登录中(可能弹浏览器)...";
+  btn.textContent = "通行密钥登录中...";
   let timer = setTimeout(() => {
-    btn.textContent = "请在弹出的浏览器中完成登录...";
+    btn.textContent = "正在降级登录(可能弹浏览器)...";
   }, 10000);
   try {
     const res = await fetch("/sso_login", {
@@ -351,17 +351,17 @@ async function ssoLogin() {
     }).then((r) => r.json());
     clearTimeout(timer);
     if (res.code === 0) {
-      alert("SSO 登录成功 (auth.txt 已更新)");
+      alert("通行密钥/SSO 登录成功 (auth.txt 已更新)");
       document.getElementById("auth").value = "";
-      document.getElementById("auth").placeholder = "已通过 SSO 登录";
+      document.getElementById("auth").placeholder = "已通过通行密钥/SSO 登录";
     } else {
-      alert("SSO 登录结果: " + res.msg);
+      alert("通行密钥/SSO 登录结果: " + res.msg);
     }
   } catch (e) {
     clearTimeout(timer);
-    alert("SSO 登录请求失败(可能超时): " + e);
+    alert("通行密钥/SSO 登录请求失败(可能超时): " + e);
   } finally {
     btn.disabled = false;
-    btn.textContent = "SSO 登录";
+    btn.textContent = "通行密钥登录";
   }
 }

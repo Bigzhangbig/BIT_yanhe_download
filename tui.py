@@ -148,9 +148,9 @@ class ChooseCourseScreen(ModalScreen[str]):
         elif option_id == "by-search":
             self.app.push_screen(SearchCourseScreen(), self._on_result)
         elif option_id == "by-mine":
-            if not utils.read_auth():
+            if not utils.ensure_auth():
                 self.app.push_screen(
-                    MessageScreen("请先登录 (输入课程号走 SSO 后再来)", back=True)
+                    MessageScreen("请先登录 (检查 bit-virtual-passkey.json 或输入课程号登录)", back=True)
                 )
                 return
             self._fetch_and_pick("我的课程", lambda: utils.get_my_courses(page=1, page_size=16))
