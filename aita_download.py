@@ -257,27 +257,34 @@ def download_file(url, destination, progress_callback=None, extra_headers=None, 
     raise AitaDownloadError("媒体服务器分段过多，下载未完成；续传文件已保留")
 
 
-def _is_hls(url: str, extra_headers=None) -> bool:
+def _is_hls(url: str, extra_headers=None, session=None) -> bool:
     if urlsplit(url).scheme not in ("http", "https"):
         raise AitaDownloadError("媒体 URL 必须是 HTTP(S) 地址")
+    own_session = session is None
+    if own_session:
+        session = requests.Session()
+        session.trust_env = False
     try:
-        with requests.Session() as session:
-            session.trust_env = False
-            with session.get(url, headers={"Range": "bytes=0-511", **(extra_headers or {})},
-                             stream=True, timeout=(10, 30)) as response:
-                if response.status_code not in (200, 206):
-                    raise AitaDownloadError(f"媒体播放地址暂不可用（HTTP {response.status_code}）")
-                prefix = bytearray()
-                for chunk in response.iter_content(512):
-                    prefix.extend(chunk)
-                    if len(prefix) >= 512:
-                        break
-                first = bytes(prefix).lstrip()
-                if first.lower().startswith((b"<html", b"<!doctype html")):
-                    raise AitaDownloadError("媒体地址返回网页，而非媒体")
-                return first.startswith(b"#EXTM3U")
+        # 响应在返回前关闭：边缘限制同一媒体 URL 的并发连接，
+        # 探测连接未关就发下一个请求会被 403。
+        with session.get(url, headers={"Range": "bytes=0-511", **(extra_headers or {})},
+                         stream=True, timeout=(10, 30)) as response:
+            if response.status_code not in (200, 206):
+                raise AitaDownloadError(f"媒体播放地址暂不可用（HTTP {response.status_code}）")
+            prefix = bytearray()
+            for chunk in response.iter_content(512):
+                prefix.extend(chunk)
+                if len(prefix) >= 512:
+                    break
+            first = bytes(prefix).lstrip()
+            if first.lower().startswith((b"<html", b"<!doctype html")):
+                raise AitaDownloadError("媒体地址返回网页，而非媒体")
+            return first.startswith(b"#EXTM3U")
     except requests.RequestException:
         raise AitaDownloadError("媒体地址探测失败；请稍后重试") from None
+    finally:
+        if own_session:
+            session.close()
 
 
 def _signed_hls_playlist(url: str, headers: dict) -> list[str]:
@@ -334,6 +341,10 @@ def _media_segment(url: str, destination: Path, kind: str, progress_callback=Non
         signed_url, extra_headers = sign(url)
     else:
         signed_url, extra_headers = url, None
+    # 探测与下载必须串行且连接不重叠：边缘限制同一媒体 URL 的并发连接，
+    # 重叠即 403。共用一个会话，探测的响应在 _is_hls 返回前关闭。
+    shared = requests.Session()
+    shared.trust_env = False
     if destination.exists():
         if kind == "audio" and not Path(str(destination) + ".source.json").exists():
             source = Path(str(destination) + ".source")
@@ -349,7 +360,12 @@ def _media_segment(url: str, destination: Path, kind: str, progress_callback=Non
         download_file(signed_url, destination, extra_headers=extra_headers, identity=url)
         _probe(destination, kind)
         return destination
-    if _is_hls(signed_url, extra_headers):
+    try:
+        is_hls = _is_hls(signed_url, extra_headers, session=shared)
+    finally:
+        # 探测连接必须先释放，下载（另一个会话）才能通过边缘的并发限制
+        shared.close()
+    if is_hls:
         destination.parent.mkdir(parents=True, exist_ok=True)
         if sign:
             parts = _download_signed_hls(signed_url, extra_headers, sign, destination, kind, progress_callback)
