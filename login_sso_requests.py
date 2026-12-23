@@ -178,7 +178,9 @@ def _prompt_user_for_code(prompt_text: str, *, allow_empty: bool = False) -> str
         try:
             code = input(f"\n[prompt] {prompt_text}: ").strip()
         except EOFError:
-            raise RuntimeError("用户中断输入 (EOF)")
+            raise RuntimeError(
+                "用户中断输入 (EOF)。当前为非交互环境(无终端 stdin),请在交互终端中运行,或改用 login_sso_unified.py 的浏览器 fallback 登录。"
+            )
         if code or allow_empty:
             return code
         print("[prompt] 不能为空,请重新输入")
