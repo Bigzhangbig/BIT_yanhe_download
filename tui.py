@@ -8,6 +8,7 @@
 """
 import os
 import sys
+from datetime import date
 from typing import Any
 
 import utils
@@ -18,6 +19,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
+    Checkbox,
     Input,
     Label,
     OptionList,
@@ -183,6 +185,8 @@ class ChooseCourseScreen(ModalScreen[str]):
             ol = OptionList(id="course-actions")
             ol.add_option(Option("输入课程号", id="by-id"))
             ol.add_option(Option("搜索我的课程" if self.app.platform == AITA else "搜索课程", id="by-search"))
+            if self.app.platform == AITA:
+                ol.add_option(Option("搜索全校课程", id="by-school"))
             ol.add_option(Option("我的课程", id="by-mine"))
             yield ol
         yield Static("Textual TUI · BIT 延河课堂", id="status")
@@ -207,6 +211,8 @@ class ChooseCourseScreen(ModalScreen[str]):
             self.app.push_screen(InputCourseIdScreen(), self._on_result)
         elif option_id == "by-search":
             self.app.push_screen(SearchCourseScreen(), self._on_result)
+        elif option_id == "by-school":
+            self.app.push_screen(SearchSchoolScreen(), self._on_result)
         elif option_id == "by-mine":
             provider = self.app.provider
             try:
@@ -348,6 +354,86 @@ class SearchCourseScreen(ModalScreen[str]):
         self.dismiss("")
 
 
+class SearchSchoolScreen(ModalScreen[str]):
+    """搜索全校课程 — 关键词 + 日期 + 仅看有回放。"""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "返回"),
+        Binding("ctrl+enter", "do_search", "搜索"),
+    ]
+
+    def compose(self) -> ComposeResult:
+        yield Static("搜索全校课程", id="title")
+        yield Static("关键词 (可空) + 日期 (YYYY-MM-DD, 默认今天) + 仅看有回放", id="subtitle")
+        with Vertical(id="stage"):
+            yield Label("搜索关键词 (中文点下方按钮, 英文可直接输 / ⌘V 粘贴)：")
+            yield Input(placeholder="例如 数据结构", id="keyword")
+            yield Button("输入关键词（中文对话框）", id="kw-dialog")
+            yield Label("日期 (YYYY-MM-DD，留空=今天)：")
+            yield Input(value=date.today().isoformat(), placeholder="YYYY-MM-DD", id="search-date")
+            yield Checkbox("仅看有回放", value=True, id="ready-only")
+            with Horizontal(id="button-row"):
+                yield Button("搜索", id="search-btn", variant="primary")
+        yield Static("Enter / Ctrl+Enter 搜索 · Esc 返回", id="status")
+
+    def on_mount(self) -> None:
+        self.query_one("#keyword", Input).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "kw-dialog":
+            keyword = utils.prompt_external("输入搜索关键词")
+            if keyword:
+                self.query_one("#keyword", Input).value = keyword
+        elif event.button.id == "search-btn":
+            self._do_search()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self._do_search()
+
+    def action_do_search(self) -> None:
+        self._do_search()
+
+    def _do_search(self) -> None:
+        keyword = self.query_one("#keyword", Input).value.strip()
+        date_text = self.query_one("#search-date", Input).value.strip()
+        ready_only = self.query_one("#ready-only", Checkbox).value
+        if date_text:
+            try:
+                parsed = date.fromisoformat(date_text)
+                if parsed.isoformat() != date_text:
+                    raise ValueError("日期格式非 YYYY-MM-DD")
+            except ValueError:
+                self.app.push_screen(MessageScreen("日期格式不正确，请使用 YYYY-MM-DD", back=True))
+                return
+        try:
+            # 全校搜索按课堂聚合，单日可达数百门；逐页收齐后再进选择列表
+            result = _courses_for_picker(
+                AITA, self.app.provider.search_all_courses,
+                keyword=keyword, search_date=date_text or None, ready_only=ready_only)
+        except Exception as e:
+            self.app.push_screen(MessageScreen(f"搜索课程失败: {e}", back=True))
+            return
+        courses = result if isinstance(result, list) else result.get("data", [])
+        if not courses:
+            self.app.push_screen(MessageScreen("未找到任何课程", back=True))
+            return
+        labels = [(_format_course(c), str(c["id"])) for c in courses]
+        self.app.push_screen(
+            PickOneScreen(
+                "搜索结果 — 请选择课程", labels,
+                f"共 {len(courses)} 门", courses=courses,
+            ),
+            self._on_pick,
+        )
+
+    def _on_pick(self, courseID: str | None) -> None:
+        if courseID:
+            self.dismiss(courseID)
+
+    def action_cancel(self) -> None:
+        self.dismiss("")
+
+
 class PickOneScreen(ModalScreen[str]):
     """单选课程列表。带可选学期筛选 (传入 courses 时启用)。"""
 
@@ -387,8 +473,10 @@ class PickOneScreen(ModalScreen[str]):
                     id="semester-filter",
                 )
             ol = OptionList(id="pick")
-            for label, _ in self._items:
-                ol.add_option(Option(label, id=label))
+            for label, value in self._items:
+                # option id 必须用课程 id：展示文字在同名同教师课程间可能完全相同，
+                # 用文字当 id 会 DuplicateID 崩溃，且选中时会命中第一门同名课
+                ol.add_option(Option(label, id=value))
             yield ol
         yield Static("Enter 确认 · Esc 返回", id="status")
 
@@ -405,15 +493,12 @@ class PickOneScreen(ModalScreen[str]):
         for label, value in self._items:
             semester = self._item_semester.get(value, "全部")
             if self._filter == "全部" or semester == self._filter:
-                ol.add_option(Option(label, id=label))
+                ol.add_option(Option(label, id=value))
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option.id is None:
             return
-        for label, value in self._items:
-            if label == event.option.id:
-                self.dismiss(value)
-                return
+        self.dismiss(event.option.id)
 
     def action_cancel(self) -> None:
         self.dismiss("")

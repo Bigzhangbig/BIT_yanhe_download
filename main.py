@@ -111,7 +111,33 @@ def main_plain(args=None):
                 raise RuntimeError("身份验证失败")
 
     if not courseID:
-        courseID = _pick_from_my_courses(_PROVIDER)
+        if platform == AITA:
+            try:
+                keyword = input("输 入 全 校 搜 索 关 键 词 (只 搜 今 天 有 课 的 课 程, 直 接 回 车 = 列 出 我 的 课 程): ").strip()
+            except EOFError:
+                keyword = ""
+            if keyword:
+                # 全校搜索按 search_time 单日过滤（默认今天），逐页收齐
+                courses = []
+                for page in range(1, 101):
+                    rows = _PROVIDER.search_all_courses(keyword=keyword, page=page, page_size=100)
+                    courses.extend(rows)
+                    if len(rows) < 100:
+                        break
+                if not courses:
+                    raise ValueError("全校搜索未找到课程（只搜索今天有课的课程；"
+                                     "其他日期请用 TUI 或 WebUI 指定日期）")
+                for index, course in enumerate(courses):
+                    term = f"{course.get('school_year', '')} 第{course.get('semester')}学期"
+                    print(f"[{index}] {course.get('name_zh', '?')} "
+                          f"{'/'.join(course.get('professors') or [])} {term}")
+                pick = input(f"选 择 课 程 编 号 (0-{len(courses) - 1}): ").strip()
+                index = int(pick) if pick.isdigit() else -1
+                if not 0 <= index < len(courses):
+                    raise ValueError("课程编号无效")
+                courseID = str(courses[index]["id"])
+        if not courseID:
+            courseID = _pick_from_my_courses(_PROVIDER)
     _VIDEO_LIST, _COURSE_NAME, _PROFESSOR = _PROVIDER.get_course_info(courseID=courseID)
     _VIDEO_LIST = filter_lessons(_VIDEO_LIST, sub_id)
     if sub_id and not _VIDEO_LIST:

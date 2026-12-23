@@ -35,7 +35,7 @@ Optional subtitle generation (after downloading videos):
 
 - `platforms.py` — 平台选择的单一 seam：`YANHE`/`AITA` 常量、`provider_for`（两个 provider 公开方法签名一致，`ensure_auth(courseID=None)`）、`parse_course_reference`（课程 ID/URL 解析，跨平台域名校验）、`TRACK_NAMES` + `parse_tracks`（want_* 轨道字典唯一来源）、`filter_lessons`（sub_id 课次过滤）。
 - `utils.py` — 旧站 shared logic. Handles HTTP headers, Bearer auth (read/write `auth.txt`), Yanhe API communication (`cbiz.yanhekt.cn`), URL signing with MD5 timestamps, and audio URL fetching.
-- `aita_client.py` — AITA 新站客户端（`AitaClient`，持久化为独立 cookie jar）。课程/学期/课次/媒体解析（媒体列表按实际响应形态兼容 dict 数组），ASR 转录读取（`get_lesson_transcript`，端点 `search-trans-result`，code 10002 = 未发布），CAS 登录与 cookie 校验（`ensure_auth`/`login`/`set_auth`）。
+- `aita_client.py` — AITA 新站客户端（`AitaClient`，持久化为独立 cookie jar）。课程/学期/课次/媒体解析（媒体列表按实际响应形态兼容 dict 数组），全校课程搜索（`search_all_courses`，端点 `search-role-course-list`，按 `search_time` 日期取当日全校课堂并按 `course_id` 聚合；`search_courses` 仍是本人课程的本地过滤），ASR 转录读取（`get_lesson_transcript`，端点 `search-trans-result`，code 10002 = 未发布），CAS 登录与 cookie 校验（`ensure_auth`/`login`/`set_auth`）。
 - `aita_download.py` — AITA 媒体下载：匿名 MP4/AAC 直链（206 续传、Content-Length 校验、原子发布）+ HLS via ffmpeg（stderr 信号 + 时长比对防“假完成”）、多段 concat、双视频合并 MKV（vga_offset=0）、转录 srt/txt/json 落盘（`write_transcript`）。不使用旧站签名函数。
 - `auth_aita.py` — 人工 AITA 登录入口：patchright 浏览器登录、cookie 导入（LWP/Netscape/Patchright storage state）与校验；失败不覆盖有效旧 jar。
 - `m3u8dl.py` — 旧站 core downloader. Downloads m3u8 streams in parallel (32 threads by default) with bounded queue, handles nested m3u8 playlists, AES key download, periodic signature refresh in a background thread, and merges `.ts` segments into `.mp4` via ffmpeg.

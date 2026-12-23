@@ -11,7 +11,7 @@ import re
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import date, datetime
 from http.cookiejar import Cookie, LWPCookieJar, MozillaCookieJar
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlsplit
@@ -29,6 +29,7 @@ DETAIL = "/courseapi/v3/multi-search/get-course-detail"
 TERMS = "/courseapi/index.php/v2/course/get-term-years"
 SUB_INFO = "/courseapi/v3/portal-home-setting/get-sub-info"
 TRANSCRIPT = "/courseapi/v3/web-socket/search-trans-result"
+SCHOOL_SEARCH = "/courseapi/v3/course-live-role/search-role-course-list"
 INFOSIMPLE = "/userapi/v1/infosimple"
 USER_INFO = "/userapi/v1/info"
 # Media requests must look like the web player: the edge rejects unknown
@@ -176,6 +177,103 @@ def _course(item: dict) -> dict:
             "semester": int(match.group(2)) if match else None,
             "term_id": _text(item.get("Term") or item.get("term")),
             "term_name": term_name}
+
+
+def _flatten_role_items(raw) -> list[dict]:
+    """把全校搜索 list（扁平课堂或节次分组）展平为课堂 dict 列表。"""
+    if not isinstance(raw, list):
+        return []
+    items = []
+    for entry in raw:
+        if isinstance(entry, dict) and isinstance(entry.get("list"), list):
+            items.extend(_flatten_role_items(entry["list"]))
+        elif isinstance(entry, dict):
+            items.append(entry)
+    return items
+
+
+def _role_course_name(item: dict) -> str:
+    for key in ("course_title", "title", "course_name"):
+        name = _text(item.get(key))
+        if name:
+            return name
+    sub_title = _text(item.get("sub_title"))
+    fallback = sub_title.split("第", 1)[0].strip()
+    return fallback or "未命名课程"
+
+
+def _role_term(item: dict) -> tuple[str, object]:
+    term_name = _text(item.get("term_name"))
+    match = re.match(r"^(\d{4}-\d{4})-(\d+)$", term_name)
+    if match:
+        return match.group(1), int(match.group(2))
+    return "", _text(item.get("term")).strip("_")
+
+
+def _role_started_at(item: dict) -> str:
+    for key in ("course_begin", "class_begin", "start_at"):
+        value = item.get(key)
+        if value is not None and value != "":
+            return _started_at(value)
+    return ""
+
+
+def _role_lesson_date(item: dict, started_at: str) -> str:
+    match = re.match(r"\d{4}-\d{2}-\d{2}", started_at)
+    if match:
+        return match.group(0)
+    match = re.search(r"\d{4}-\d{2}-\d{2}", _text(item.get("sub_title")))
+    return match.group(0) if match else ""
+
+
+def _aggregate_courses(items) -> list[dict]:
+    """按 course_id 聚合课堂为课程粒度，并按课程名稳定排序。"""
+    groups = {}
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        course_id = _text(item.get("course_id"))
+        if course_id:
+            groups.setdefault(course_id, []).append(item)
+
+    courses = []
+    for course_id, lessons in groups.items():
+        origin = lessons[0]
+        # 同课程各课堂的 title 偶发不一致（实测同课出现过不同名字），取出现次数最多的
+        names = [_role_course_name(lesson) for lesson in lessons]
+        course_name = max(set(names), key=names.count)
+        professors = []
+        dates = []
+        samples = []
+        for lesson in lessons:
+            teacher = _text(lesson.get("lecturer_name"))
+            if teacher and teacher not in professors:
+                professors.append(teacher)
+            started_at = _role_started_at(lesson)
+            lesson_date = _role_lesson_date(lesson, started_at)
+            if lesson_date:
+                dates.append(lesson_date)
+            if len(samples) < 5:
+                samples.append({"sub_id": lesson.get("sub_id"),
+                                "title": _text(lesson.get("sub_title") or lesson.get("title")),
+                                "sub_status": lesson.get("sub_status"),
+                                "started_at": started_at,
+                                "location": _text(lesson.get("room_name"))})
+        school_year, semester = _role_term(origin)
+        courses.append({"id": course_id, "course_id": course_id,
+                        "name_zh": course_name,
+                        "professors": professors,
+                        "school_year": school_year, "semester": semester,
+                        "college_name": _text(origin.get("kkxy_name")),
+                        "term_id": _text(origin.get("term")),
+                        "term_name": _text(origin.get("term_name")),
+                        "sub_count": len(lessons),
+                        "earliest": min(dates) if dates else "",
+                        "latest": max(dates) if dates else "",
+                        "lessons_sample": samples,
+                        "provider": "aita", "origin_item": origin})
+    courses.sort(key=lambda row: row["name_zh"])
+    return courses
 
 
 def _walk_lessons(value):
@@ -425,6 +523,66 @@ class AitaClient:
                     (not wanted or row["term_id"].strip("_") in wanted or row["term_name"] in wanted)]
         offset = (page - 1) * page_size
         return filtered[offset:offset + page_size]
+
+    def search_all_courses(self, keyword='', search_date=None, ready_only=False,
+                           student_type=None, page=1, page_size=16) -> list[dict]:
+        """搜索全校课程（不限本人选课）。
+
+        - search_date: 'YYYY-MM-DD' 或 datetime.date；None 表示今天
+        - ready_only: True 时只保留 sub_status=6（有回放）的课堂来源课程
+        - student_type: None 不过滤；1 本科；2 研究生
+        - 服务端一次请求 per_page=1000（total 会退化为本页条数不可信，
+          按“本页 < per_page”终止翻页，上限 10 页防御）
+        - 课堂按 course_id 聚合为课程粒度返回，按课程名稳定排序后在本地
+          按 page/page_size 切片（page_size 为 0 时返回全部，不分页）；
+          字段兼容 TUI _format_course
+        """
+        if search_date is None:
+            search_day = date.today().isoformat()
+        elif isinstance(search_date, date):
+            search_day = search_date.isoformat()[:10]
+        else:
+            search_day = _text(search_date) or date.today().isoformat()
+
+        per_page = 1000
+        base_params = {
+            "tenant": 21,
+            "search_time": search_day,
+            "per_page": per_page,
+        }
+        # 只在需要时传 sub_live_status：缺省即全集（调研 §17.2 实测不传 = 不过滤），
+        # 显式 IN 列表反而可能漏掉未知状态码；IN 列表只用纯数字，watchable 别名
+        # 混入列表会被服务端静默丢弃。
+        if ready_only:
+            base_params["sub_live_status"] = "6"
+        keyword_text = _text(keyword)
+        if keyword_text:
+            base_params["like_title"] = keyword_text
+        if student_type is not None:
+            base_params["course_student_type"] = student_type
+
+        items = []
+        for source_page in range(1, 11):
+            data = self._request(SCHOOL_SEARCH, dict(base_params, page=source_page))
+            if str(data.get("code")) != "0":
+                msg = _text(data.get("msg"))
+                raise AitaError(f"AITA 全校搜索失败：{msg}" if msg else "AITA 全校搜索失败")
+            raw = data.get("list")
+            if raw is None:
+                raw = []
+            if not isinstance(raw, list):
+                raise AitaError("AITA 全校搜索响应结构无效")
+            items.extend(_flatten_role_items(raw))
+            if len(raw) < per_page:
+                break
+
+        if ready_only:
+            items = [item for item in items if _safe_number(item.get("sub_status")) == 6]
+        courses = _aggregate_courses(items)
+        if not page_size:
+            return courses
+        offset = (page - 1) * page_size
+        return courses[offset:offset + page_size]
 
     def get_semesters(self) -> list[dict]:
         data = self._request(TERMS, {"tenant": 21})

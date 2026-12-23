@@ -447,14 +447,33 @@ def search_courses():
     page_size = int(request.args.get("page_size", 16))
     semesters_str = request.args.get("semesters", "")
     platform = request.args.get("platform", YANHE)
+    scope = request.args.get("scope", "mine")
     semesters = [s for s in semesters_str.split(",") if s.strip()] if semesters_str else None
     try:
         provider = provider_for(platform)
         if not provider.ensure_auth():
             return jsonify({"code": 403, "msg": "请先登录"})
-        result = provider.search_courses(keyword=keyword, page=page, page_size=page_size, semesters=semesters)
-        return jsonify({"code": 0, "data": {"data": result, "current_page": page,
-                                            "last_page": page + (1 if len(result) == page_size else 0)}})
+        if platform == AITA and scope == "all":
+            # page_size=0 取聚合后的全量，本地切片并返回真实总门数，
+            # 避免"本页满了就加一页"的假翻页
+            all_courses = provider.search_all_courses(
+                keyword=keyword,
+                search_date=request.args.get("date") or None,
+                ready_only=request.args.get("ready_only") == "1",
+                page=1, page_size=0,
+            )
+            total = len(all_courses)
+            offset = (page - 1) * page_size
+            result = all_courses[offset:offset + page_size]
+            last_page = max(1, -(-total // page_size))
+        else:
+            result = provider.search_courses(keyword=keyword, page=page, page_size=page_size, semesters=semesters)
+            total = None
+            last_page = page + (1 if len(result) == page_size else 0)
+        payload = {"data": result, "current_page": page, "last_page": last_page}
+        if total is not None:
+            payload["total"] = total
+        return jsonify({"code": 0, "data": payload})
     except Exception as e:
         return _error_response(e, platform)
 

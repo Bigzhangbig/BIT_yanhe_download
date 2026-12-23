@@ -123,7 +123,7 @@ class EntrypointTests(unittest.TestCase):
         import main
 
         provider = self.FakeProvider()
-        inputs = iter(["", "0", "0"])
+        inputs = iter(["", "", "0", "0"])
         downloaded = []
         with patch.object(main, "provider_for", return_value=provider), \
              patch.object(main, "_download_one",

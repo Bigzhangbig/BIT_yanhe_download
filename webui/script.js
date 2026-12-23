@@ -5,6 +5,49 @@ let currentSearchPage = 1;
 byId("newTaskButton").onclick = () => { byId("taskPopup").style.display = "block"; loadSemesters(); };
 document.querySelector(".close").onclick = () => { byId("taskPopup").style.display = "none"; };
 
+function setupSchoolSearchControls() {
+  const container = document.createElement("div");
+  container.id = "aitaSchoolOptions";
+  container.style.display = "none";
+  container.style.margin = "4px 0";
+
+  const scopeLabel = document.createElement("label");
+  scopeLabel.style.marginRight = "14px";
+  const scopeCheckbox = document.createElement("input");
+  scopeCheckbox.type = "checkbox";
+  scopeCheckbox.id = "schoolScopeAll";
+  scopeLabel.append(scopeCheckbox, document.createTextNode("全校课程"));
+
+  const dateLabel = document.createElement("label");
+  dateLabel.style.marginRight = "14px";
+  const dateInput = document.createElement("input");
+  dateInput.type = "date";
+  dateInput.id = "schoolSearchDate";
+  dateInput.title = "全校搜索按日期过滤（留空默认今天）；学期筛选对全校搜索不生效";
+  dateLabel.append(document.createTextNode("日期 "), dateInput);
+
+  const readyLabel = document.createElement("label");
+  const readyCheckbox = document.createElement("input");
+  readyCheckbox.type = "checkbox";
+  readyCheckbox.id = "schoolReadyOnly";
+  readyCheckbox.checked = true;
+  readyLabel.append(readyCheckbox, document.createTextNode("仅看有回放"));
+
+  scopeCheckbox.onchange = () => {
+    // 日期与"仅看有回放"只对全校搜索生效，未勾选时禁用避免误导
+    dateInput.disabled = !scopeCheckbox.checked;
+    readyCheckbox.disabled = !scopeCheckbox.checked;
+    showResult(scopeCheckbox.checked
+      ? "搜索全校课程（按日期，默认今天；学期筛选不适用）后点击选择"
+      : "仅搜索当前账号的课程");
+  };
+  dateInput.disabled = true;
+  readyCheckbox.disabled = true;
+  container.append(scopeLabel, dateLabel, readyLabel);
+  byId("searchPanel").append(container);
+}
+setupSchoolSearchControls();
+
 function showResult(message) {
   const box = byId("searchResults");
   box.replaceChildren();
@@ -16,6 +59,7 @@ function showResult(message) {
 
 function changePlatform() {
   const aita = platform() === "aita";
+  byId("aitaSchoolOptions").style.display = aita ? "block" : "none";
   byId("aitaTracks").style.display = aita ? "block" : "none";
   byId("downloadType").closest(".form-group").style.display = aita ? "none" : "block";
   byId("downloadAudio").closest(".form-group").style.display = aita ? "none" : "block";
@@ -49,6 +93,11 @@ async function loadCourses(kind, page = 1) {
   const params = new URLSearchParams({ platform: platform(), page: String(page), page_size: "16" });
   if (kind === "search") {
     params.set("keyword", byId("searchKeyword").value.trim());
+    if (platform() === "aita") {
+      params.set("scope", byId("schoolScopeAll").checked ? "all" : "mine");
+      params.set("date", byId("schoolSearchDate").value || "");
+      params.set("ready_only", byId("schoolReadyOnly").checked ? "1" : "0");
+    }
     if (byId("semesterFilter").value) params.set("semesters", byId("semesterFilter").value);
   }
   showResult("加载中...");

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 from unittest.mock import Mock, patch
 
 import m3u8dl
@@ -43,8 +43,12 @@ class CompletionTests(unittest.TestCase):
             task = dict(uuid='dummy', canceled=False, tot=4, cur=2, merge_status=1)
             process = Mock(exitcode=code)
             process.is_alive.return_value = False
+            # 真实队列排空后 get_nowait 会抛 Empty；裸 Mock 永不抛会让
+            # run_queued_task join 后的 while True 排空循环死转。
+            queue = Mock()
+            queue.get_nowait.side_effect = Empty
             with patch.object(web.multiprocessing, 'Process', return_value=process), \
-                    patch.object(web.multiprocessing, 'Queue', return_value=Mock()):
+                    patch.object(web.multiprocessing, 'Queue', return_value=queue):
                 web.run_queued_task(task)
             process.join.assert_called_once()
             self.assertEqual(task['merge_status'], state)
