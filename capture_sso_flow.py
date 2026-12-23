@@ -11,6 +11,7 @@
 
 输出: ./sso_capture.json
 """
+import argparse
 import json
 import sys
 import time
@@ -67,6 +68,14 @@ def extract_form_inputs(html: str) -> dict:
 
 
 def main():
+    ap = argparse.ArgumentParser(description="抓取 SSO 完整 CAS 登录流程的网络请求与响应")
+    ap.add_argument(
+        "--channel",
+        default="chrome",
+        help="Playwright 浏览器 channel(默认 chrome,可传 msedge 等 Playwright 支持的 channel)",
+    )
+    args = ap.parse_args()
+
     capture = {
         "started_at": time.time(),
         "trigger_url": DEFAULT_TRIGGER_URL,
@@ -166,8 +175,8 @@ def main():
                 break
 
     with sync_playwright() as p:
-        print("[capture] 启动 patchright (clean profile, 强制走完整 SSO flow)...")
-        browser = p.chromium.launch(headless=False, channel="chrome")
+        print(f"[capture] 启动 patchright (channel={args.channel}, clean profile, 强制走完整 SSO flow)...")
+        browser = p.chromium.launch(headless=False, channel=args.channel)
         ctx = browser.new_context(
             ignore_https_errors=True,
             user_agent=(
