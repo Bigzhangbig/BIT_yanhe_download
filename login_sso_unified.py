@@ -1,12 +1,13 @@
 """
-3 层 fallback 延河课堂 SSO 登录。
+默认优先通行密钥登录的延河课堂 SSO fallback 登录。
 
+Tier 0: passkey_login (纯 Python WebAuthn) - 默认，无需浏览器/密码/captcha, 使用 bit-virtual-passkey.json
 Tier 1: login_sso_requests (纯 requests) - 无浏览器, 最快
 Tier 2: headless_login (无头 patchright)  - 浏览器但不显示窗口, 自动填表
 Tier 3: auth_patchright (有头 patchright)  - 浏览器+UI, 用户手动做 captcha
 
 调用 `uv run python login_sso_unified.py` 一条命令走完全部 fallback,
-只在真的撞到必须人来交互的 captcha(滑块/勾选/扫码)时提示手动跑有头版本.
+默认优先使用 bit-virtual-passkey.json 通行密钥登录。
 """
 import argparse
 import sys
@@ -33,15 +34,41 @@ def run_unified_login(
     username: str = None,
     password: str = None,
     auth_file: str = "auth.txt",
+    passkey_file: str | None = None,
+    skip_passkey: bool = False,
     skip_tier1: bool = False,
     skip_tier2: bool = False,
     quiet: bool = False,
 ) -> int:
-    """跑完 3 层 fallback SSO 登录, 成功时 token 已写入 auth_file。
+    """跑完 fallback SSO 登录, 成功时 token 已写入 auth_file。
 
     返回 EXIT_* 退出码。可被 main.py / webui 等 import 调用,
-    无需走 CLI argparse。默认顺序: requests -> headless -> headful 提示。
+    无需走 CLI argparse。默认顺序: passkey -> requests -> headless -> headful。
     """
+    # ===== Tier 0: 纯 Python WebAuthn 通行密钥登录 =====
+    if not skip_passkey:
+        from passkey_login import passkey_login, resolve_passkey_path
+
+        pk_path = resolve_passkey_path(passkey_file)
+        if pk_path.is_file():
+            if not quiet:
+                print(f"[unified] === Tier 0: 通行密钥登录 ({pk_path}) ===")
+            t0 = time.monotonic()
+            try:
+                token = passkey_login(
+                    passkey_file=pk_path,
+                    username=username,
+                    verbose=not quiet,
+                )
+                if not quiet:
+                    print(f"[unified] Tier 0 成功 ({time.monotonic() - t0:.1f}s)")
+                return _write_and_verify(token, auth_file, "tier0")
+            except Exception as e:
+                print(f"[unified] Tier 0 失败: {e}")
+                print("[unified] -> 降级到 Tier 1 (纯 requests) 兜底")
+        elif not quiet:
+            print(f"[unified] 未找到通行密钥文件 ({pk_path})，降级到 Tier 1 (纯 requests)")
+
     # 拿凭据
     if username and password:
         sid, pwd = username, password
@@ -148,12 +175,14 @@ def _write_and_verify(token: str, auth_file: str, tier_label: str) -> int:
 
 def main():
     ap = argparse.ArgumentParser(
-        description="3 层 fallback SSO 登录 (requests -> headless -> headful)"
+        description="延河课堂 SSO 登录（默认优先通行密钥: passkey -> requests -> headless -> headful）"
     )
     ap.add_argument("--env-file", default=".env", help="从该文件读 STUDENT_ID + PASSWORD")
     ap.add_argument("--username", help="覆盖 .env 里的 STUDENT_ID")
     ap.add_argument("--password", help="覆盖 .env 里的 PASSWORD")
     ap.add_argument("--auth-file", default="auth.txt", help="输出文件")
+    ap.add_argument("--passkey-file", default=None, help="通行密钥 JSON 文件路径（默认 bit-virtual-passkey.json）")
+    ap.add_argument("--skip-passkey", action="store_true", help="跳过 Tier 0 通行密钥登录")
     ap.add_argument("--skip-tier1", action="store_true", help="跳过纯 requests, 直接 headless")
     ap.add_argument("--skip-tier2", action="store_true", help="跳过 headless patchright, 直接提示 headful")
     ap.add_argument("--quiet", action="store_true", help="只打必要输出")
@@ -163,6 +192,8 @@ def main():
         username=args.username,
         password=args.password,
         auth_file=args.auth_file,
+        passkey_file=args.passkey_file,
+        skip_passkey=args.skip_passkey,
         skip_tier1=args.skip_tier1,
         skip_tier2=args.skip_tier2,
         quiet=args.quiet,

@@ -196,7 +196,7 @@ function selectAll(select) { byId("courseList").querySelectorAll("li").forEach((
 async function ssoLogin() {
   const button = document.activeElement;
   button.disabled = true;
-  button.textContent = "登录中...";
+  button.textContent = "通行密钥登录中...";
   try {
     const response = await fetch("/sso_login", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ platform: platform(), course_id: byId("courseId").value,
@@ -205,7 +205,7 @@ async function ssoLogin() {
     const data = await response.json();
     alert(data.msg || "登录完成");
   } catch (error) { alert(`登录失败: ${error}`); }
-  finally { button.disabled = false; button.textContent = "SSO 登录"; }
+  finally { button.disabled = false; button.textContent = "通行密钥登录"; }
 }
 byId("searchKeyword").addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); doSearch(); }

@@ -29,8 +29,9 @@ headers = {
 def auth_prompt(code=True):
     return [
         "请先登录延河课堂",
-        "方式1: 输入学号和密码（命令行或 .env 配置）",
-        "方式2: 在浏览器登录后复制 localStorage.auth.token 到这里",
+        "方式1: 通行密钥登录（默认，使用 bit-virtual-passkey.json，可运行 uv run python passkey_login.py）",
+        "方式2: 输入学号和密码（命令行或 .env 配置）",
+        "方式3: 在浏览器登录后复制 localStorage.auth.token 到这里",
         "在延河课堂的地址栏输入 javascript:alert(JSON.parse(localStorage.auth).token)",
         '注意粘贴时浏览器会自动去掉"javascript:"，需要手动补上',
         "或者按F12打开控制台粘贴这段代码",
@@ -99,12 +100,20 @@ def write_auth(auth):
 
 def ensure_auth(courseID=None):
     """
-    确保认证有效。优先使用现有 auth.txt，失效时走 3 层 fallback SSO 登录
-    (requests -> headless -> headful 提示)。返回 True 表示认证成功。
+    确保认证有效。优先使用现有 auth.txt，失效时默认走通行密钥登录
+    (passkey -> requests -> headless -> headful)。返回 True 表示认证成功。
     login_sso_unified 内部成功时已写 auth.txt。
     """
-    if read_auth() and test_auth(courseID=courseID or "0"):
-        return True
+    token = read_auth()
+    if token:
+        try:
+            if courseID:
+                if test_auth(courseID=courseID):
+                    return True
+            elif is_valid_yhe_token(token) and bool(get_my_courses(page=1, page_size=1)):
+                return True
+        except Exception:
+            pass
     try:
         from login_sso_unified import run_unified_login, EXIT_OK
         rc = run_unified_login(quiet=False)
@@ -134,7 +143,8 @@ def test_auth(courseID):
         f"https://cbiz.yanhekt.cn/v2/course/session/list?course_id={courseID}",
         headers=headers,
     )
-    return bool(res.json()["data"])
+    body = res.json()
+    return body.get("code") in (0, "0") and bool(body.get("data"))
 
 
 def is_valid_yhe_token(token: str) -> bool:
