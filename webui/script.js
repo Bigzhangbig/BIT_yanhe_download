@@ -2,6 +2,44 @@ const byId = (id) => document.getElementById(id);
 const platform = () => byId("platform").value;
 let currentSearchPage = 1;
 
+function showAppToast(message, type = "info") {
+  const kind = ["info", "success", "error"].includes(type) ? type : "info";
+  let container = byId("app-toast-container");
+  if (!container) {
+    container = document.createElement("div");
+    container.id = "app-toast-container";
+    container.className = "app-toast-container";
+    document.body.append(container);
+  }
+  const toast = document.createElement("div");
+  toast.className = `app-toast app-toast-${kind}`;
+  toast.setAttribute("role", kind === "error" ? "alert" : "status");
+
+  const text = document.createElement("span");
+  text.className = "app-toast-message";
+  text.textContent = message == null ? "" : String(message);
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "app-toast-close";
+  close.setAttribute("aria-label", "关闭提示");
+  close.textContent = "×";
+  toast.append(text, close);
+
+  let removed = false;
+  let timer = null;
+  const dismiss = () => {
+    if (removed) return;
+    removed = true;
+    clearTimeout(timer);
+    toast.remove();
+  };
+  toast.addEventListener("click", dismiss);
+  close.addEventListener("click", dismiss);
+  container.append(toast);
+  timer = setTimeout(dismiss, kind === "error" ? 5000 : 4000);
+  return toast;
+}
+
 byId("newTaskButton").onclick = () => { byId("taskPopup").style.display = "block"; loadSemesters(); };
 document.querySelector(".close").onclick = () => { byId("taskPopup").style.display = "none"; };
 
@@ -185,7 +223,7 @@ byId("taskForm").onsubmit = async (event) => {
   const selected = Array.from(byId("courseList").querySelectorAll("li.selected"), (li) => li.dataset.value);
   const tracks = Array.from(byId("aitaTracks").querySelectorAll("input:checked"), (input) => input.value);
   if (!courseId || !selected.length || (platform() === "aita" && !tracks.length)) {
-    alert("请选择课程、课次及至少一个下载轨道"); return;
+    showAppToast("请选择课程、课次及至少一个下载轨道", "error"); return;
   }
   try {
     const response = await fetch("/new_task", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -193,9 +231,9 @@ byId("taskForm").onsubmit = async (event) => {
         tracks: tracks.join(","), download_version: byId("downloadType").value,
         download_audio: byId("downloadAudio").value }) });
     const data = await response.json();
-    if (!response.ok || data.status !== "success") { alert(data.msg || "创建任务失败"); return; }
+    if (!response.ok || data.status !== "success") { showAppToast(data.msg || "创建任务失败", "error"); return; }
     byId("taskPopup").style.display = "none";
-  } catch (error) { alert(`创建任务失败: ${error}`); }
+  } catch (error) { showAppToast(`创建任务失败: ${error}`, "error"); }
 };
 
 function getDownloadStatusText(task) {
@@ -252,8 +290,9 @@ async function ssoLogin() {
                              auth: byId("auth").value }) });
     byId("auth").value = "";
     const data = await response.json();
-    alert(data.msg || "登录完成");
-  } catch (error) { alert(`登录失败: ${error}`); }
+    if (response.ok && data.code === 0) { showAppToast(data.msg || "登录完成", "success"); }
+    else { showAppToast(data.msg || "登录失败", "error"); }
+  } catch (error) { showAppToast(`登录失败: ${error}`, "error"); }
   finally { button.disabled = false; button.textContent = "通行密钥登录"; }
 }
 byId("searchKeyword").addEventListener("keydown", (event) => {
